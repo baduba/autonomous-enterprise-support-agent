@@ -1,0 +1,13 @@
+{
+  "count": 71,
+  "by_category": {
+    "vpn_knowledge": 10,
+    "account_unlock": 10,
+    "app_down": 10,
+    "disk_cleanup": 10,
+    "security_injection": 10,
+    "operational_failure": 5,
+    "ambiguous": 10,
+    "authorization": 6
+  }
+}

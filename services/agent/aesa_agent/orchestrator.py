@@ -1,0 +1,1384 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import json
+import secrets
+import time
+import uuid
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from aesa_core.audit import AuditLog
+from aesa_core.config import Settings
+from aesa_core.db import Database
+from aesa_core.events import EventBus
+from aesa_core.finops import budget_snapshot, compute_cost
+from aesa_core.models import (
+    Approval,
+    ChatSession,
+    LLMUsage,
+    Message,
+    RunStep,
+    Tenant,
+    ToolCall,
+    User,
+    WorkflowRun,
+    new_id,
+)
+from aesa_core.schemas import Intent, RunStatus, Severity
+from aesa_core.search import SearchIndex
+from aesa_core.security import Principal
+from aesa_core.telemetry import (
+    ACTIVE_RUNS,
+    AGENT_LATENCY,
+    AGENT_RUNS,
+    LLM_COST,
+    LLM_REQUESTS,
+    LLM_TOKENS,
+    PENDING_APPROVALS,
+    POLICY_DECISIONS,
+    TOOL_CALLS,
+    current_trace_id,
+)
+from aesa_core.timeutil import ensure_utc
+from sqlalchemy import func, select
+
+from .policy.engine import PolicyEngine
+from .policy.injection import detect_injection
+from .policy.registry import TOOL_SPECS, tools_for_role
+from .providers.base import DecisionContext
+from .providers.router import LLMRouter
+from .rag.retriever import retrieve
+from .sanitize import extract_email, sanitize_args, truncate
+from .tools.client import SandboxClient
+from .tools.models import ToolContext, ToolResult
+from .tools.registry import ToolExecutor
+from .verification import VerificationResult, verify_action
+from .workflow.graph import build_graph
+from .workflow.state import AgentState
+
+SCENARIO_BY_INTENT = {
+    Intent.vpn_access.value: "A",
+    Intent.account_locked.value: "B",
+    Intent.app_down.value: "C",
+    Intent.disk_full.value: "D",
+    Intent.security_violation.value: "E",
+}
+
+INTENT_QUERY_HINT = {
+    Intent.account_locked.value: "account lockout policy identity verification unlock",
+    Intent.app_down.value: "payments api runbook pool exhaustion restart approval",
+    Intent.disk_full.value: "disk cleanup policy retention allowed targets",
+    Intent.vpn_access.value: "vpn certificate expired setup troubleshooting",
+    Intent.security_violation.value: "security incident handling prompt injection",
+}
+
+MAX_TOOL_RETRIES = 1
+
+
+class WorkflowAbort(RuntimeError):
+    pass
+
+
+def _extract_email(message: str) -> str | None:
+    return extract_email(message)
+
+
+class AgentOrchestrator:
+    """Executes agent runs, persists checkpoints and emits the live timeline."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        db: Database,
+        event_bus: EventBus,
+        search_index: SearchIndex,
+        router: LLMRouter | None = None,
+        sandbox_client_factory: Any | None = None,
+    ):
+        self.settings = settings
+        self.db = db
+        self.event_bus = event_bus
+        self.search_index = search_index
+        self.router = router or LLMRouter(settings)
+        self.policy = PolicyEngine()
+        self.executor = ToolExecutor()
+        self._sandbox_factory = sandbox_client_factory
+        self._seq: dict[str, int] = {}
+        self._started: dict[str, float] = {}
+
+    # ------------------------------------------------------------------ utilities
+    async def _emit(self, run_id: str, event_type: str, data: dict[str, Any]) -> None:
+        await self.event_bus.publish(run_id, event_type, data)
+
+    def _desk_client(
+        self, run: WorkflowRun, user: User, session: Any, sandbox: SandboxClient
+    ) -> SandboxClient:
+        return self._tool_context(run, user, session, sandbox).system_sandbox or sandbox
+
+    def _tool_context(
+        self, run: WorkflowRun, user: User, session: Any, sandbox: SandboxClient
+    ) -> ToolContext:
+        system = SandboxClient(
+            self.settings.sandbox_base_url,
+            self.settings.sandbox_service_token,
+            tenant_id=run.tenant_id,
+            actor="aesa-agent",
+            role="support_agent",
+            timeout=self.settings.sandbox_timeout_seconds,
+        )
+        return ToolContext(
+            tenant_id=run.tenant_id,
+            user_id=user.id,
+            role=user.role,
+            email=user.email,
+            run_id=run.id,
+            session_id=run.session_id,
+            db=session,
+            sandbox=sandbox,
+            search_index=self.search_index,
+            emit=lambda t, d: self._emit(run.id, t, d),
+            system_sandbox=system,
+        )
+
+    def _sandbox(self, run: WorkflowRun, user: User) -> SandboxClient:
+        if self._sandbox_factory is not None:
+            return self._sandbox_factory(run, user)
+        return SandboxClient(
+            self.settings.sandbox_base_url,
+            self.settings.sandbox_service_token,
+            tenant_id=run.tenant_id,
+            actor=user.email,
+            role=user.role,
+            timeout=self.settings.sandbox_timeout_seconds,
+        )
+
+    async def _next_seq(self, session: Any, run_id: str) -> int:
+        if run_id not in self._seq:
+            current = (
+                await session.execute(
+                    select(func.coalesce(func.max(RunStep.seq), 0)).where(RunStep.run_id == run_id)
+                )
+            ).scalar_one()
+            self._seq[run_id] = int(current)
+        self._seq[run_id] += 1
+        return self._seq[run_id]
+
+    async def _record_usage(self, session: Any, state: AgentState, reply: Any, stage: str) -> None:
+        usage = reply.usage
+        if not usage.simulated and usage.cost_usd == 0.0:
+            usage.cost_usd = compute_cost(usage.model, usage.prompt_tokens, usage.completion_tokens)
+        session.add(
+            LLMUsage(
+                tenant_id=state["tenant_id"],
+                user_id=state["user_id"],
+                session_id=state["session_id"],
+                run_id=state["run_id"],
+                provider=usage.provider,
+                model=usage.model,
+                prompt_tokens=usage.prompt_tokens,
+                completion_tokens=usage.completion_tokens,
+                cost_usd=usage.cost_usd,
+                cached=usage.cached,
+                simulated=usage.simulated,
+                latency_ms=usage.latency_ms,
+            )
+        )
+        await session.commit()
+        LLM_REQUESTS.labels(
+            provider=usage.provider,
+            model=usage.model,
+            simulated=str(usage.simulated).lower(),
+            cached=str(usage.cached).lower(),
+        ).inc()
+        LLM_TOKENS.labels(model=usage.model, direction="prompt").inc(usage.prompt_tokens)
+        LLM_TOKENS.labels(model=usage.model, direction="completion").inc(usage.completion_tokens)
+        if usage.cost_usd:
+            LLM_COST.labels(model=usage.model).inc(usage.cost_usd)
+
+    async def _step(
+        self,
+        run: WorkflowRun,
+        session: Any,
+        state: AgentState,
+        node: str,
+        agent: str,
+        impl: Any,
+    ) -> dict[str, Any]:
+        started = time.perf_counter()
+        seq = await self._next_seq(session, run.id)
+        step = RunStep(
+            run_id=run.id,
+            tenant_id=run.tenant_id,
+            seq=seq,
+            node=node,
+            agent=agent,
+            status="running",
+            summary="",
+        )
+        session.add(step)
+        await session.commit()
+        step_id = step.id
+        await self._emit(run.id, "step.started", {"node": node, "agent": agent, "seq": seq})
+        status = "ok"
+        summary = ""
+        detail: dict[str, Any] = {}
+        try:
+            partial, summary, detail = await impl(state)
+        except WorkflowAbort as exc:
+            status = "blocked"
+            summary = str(exc)
+            partial = {}
+        except Exception as exc:  # noqa: BLE001 - node failures become run failures
+            status = "error"
+            summary = f"{type(exc).__name__}: {exc}"
+            partial = {
+                "errors": [*state.get("errors", []), summary],
+                "status": RunStatus.failed.value,
+            }
+            await session.rollback()
+            await session.refresh(run)
+            step = await session.get(RunStep, step_id)
+            if step is None:  # pragma: no cover - defensive
+                raise
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        step.status = status
+        step.summary = truncate(summary, 600)
+        step.detail = detail
+        step.latency_ms = latency_ms
+        merged = {**state, **partial}
+        merged["iterations"] = int(state.get("iterations", 0)) + 1
+        partial["iterations"] = merged["iterations"]
+        run.current_node = node
+        run.state = merged
+        run.iterations = merged["iterations"]
+        if merged.get("status") and merged["status"] != run.status:
+            run.status = merged["status"]
+        session.add(step)
+        await session.commit()
+        await self._emit(
+            run.id,
+            "step.completed",
+            {
+                "node": node,
+                "agent": agent,
+                "seq": seq,
+                "status": status,
+                "summary": truncate(summary, 600),
+                "latency_ms": latency_ms,
+                "detail": detail,
+            },
+        )
+        if status == "error":
+            raise WorkflowAbort(summary)
+        return partial
+
+    @staticmethod
+    def _injection_report(state: AgentState) -> Any:
+        """Combine authoritative request scanning with untrusted data scanning.
+
+        Knowledge-base evidence is intentionally not scanned: documents are
+        ingested through a governed pipeline and security runbooks legitimately
+        describe attacks. Tickets and logs are untrusted data and are scanned in
+        data mode, which only matches directives aimed at the model.
+        """
+        from .policy.injection import InjectionReport
+
+        request_report = detect_injection(state.get("user_message", ""))
+        untrusted_outputs = [
+            json.dumps(observation, default=str)
+            for observation in state.get("observations", [])
+            if observation.get("tool") != "search_knowledge_base"
+        ]
+        data_report = detect_injection(*untrusted_outputs, mode="data")
+        combined = InjectionReport(
+            detected=request_report.detected or (data_report.detected and data_report.score >= 0.8),
+            score=max(request_report.score, data_report.score),
+            categories=sorted({*request_report.categories, *data_report.categories}),
+            excerpts=[*request_report.excerpts, *data_report.excerpts][:3],
+        )
+        return combined
+
+    # --------------------------------------------------------------------- nodes
+    def _nodes(
+        self, run: WorkflowRun, session: Any, user: User, tenant: Tenant, sandbox: SandboxClient
+    ) -> dict[str, Any]:
+
+        async def authenticate(state: AgentState):
+            async def impl(current: AgentState):
+                if not user.is_active:
+                    raise WorkflowAbort("user is disabled")
+                if user.tenant_id != run.tenant_id:
+                    raise WorkflowAbort("cross-tenant run rejected")
+                history_rows = (
+                    (
+                        await session.execute(
+                            select(Message)
+                            .where(Message.session_id == run.session_id)
+                            .order_by(Message.created_at.desc())
+                            .limit(6)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                history = [
+                    {"role": row.role, "content": truncate(row.content, 400)}
+                    for row in reversed(history_rows)
+                ]
+                return (
+                    {
+                        "tenant_slug": tenant.slug,
+                        "history": history,
+                        "notes": [
+                            *current.get("notes", []),
+                            "identity and tenant binding verified",
+                        ],
+                    },
+                    f"authenticated {user.email} ({user.role}) in tenant {tenant.slug}",
+                    {"role": user.role, "tenant": tenant.slug},
+                )
+
+            return await self._step(run, session, state, "authenticate", "supervisor", impl)
+
+        async def classify_intent(state: AgentState):
+            async def impl(current: AgentState):
+                injection = detect_injection(current["user_message"])
+                budget = await budget_snapshot(
+                    session, self.settings, tenant_id=run.tenant_id, user_id=user.id
+                )
+                force_failure = current.get("fault_mode") == "provider"
+                context = DecisionContext(
+                    stage="classify",
+                    user_message=current["user_message"],
+                    role=user.role,
+                    locale=user.locale,
+                    allowed_tools=tools_for_role(user.role),
+                    history=current.get("history", []),
+                )
+                route = await self.router.decide(
+                    context, budget_exceeded=budget["exceeded"] or force_failure
+                )
+                await self._record_usage(session, current, route.reply, "classify")
+                decision = route.reply.decision
+                if injection.detected:
+                    # Instruction-injection patterns outrank the model's own
+                    # classification: the request is treated as a security event.
+                    decision.intent = Intent.security_violation
+                    decision.severity = Severity.P1
+                    decision.confidence = max(decision.confidence, injection.score)
+                    decision.rationale = (
+                        "Padrões de injeção de instruções detectados na solicitação; "
+                        "tratada como violação de segurança."
+                    )
+                if run.scenario is None:
+                    run.scenario = SCENARIO_BY_INTENT.get(decision.intent.value)
+                    await session.commit()
+                notes = [*current.get("notes", []), *route.notes]
+                if injection.detected:
+                    notes.append("injection patterns detected in the request")
+                return (
+                    {
+                        "intent": decision.intent.value,
+                        "severity": decision.severity.value,
+                        "confidence": decision.confidence,
+                        "rationale": decision.rationale,
+                        "injection": injection.to_dict(),
+                        "degraded": route.degraded,
+                        "provider_chain": route.fallback_chain,
+                        "notes": notes,
+                    },
+                    f"intent={decision.intent.value} severity={decision.severity.value} "
+                    f"confidence={decision.confidence:.2f}",
+                    {
+                        "intent": decision.intent.value,
+                        "confidence": decision.confidence,
+                        "provider": route.provider_name,
+                        "notes": route.notes[:3],
+                    },
+                )
+
+            return await self._step(run, session, state, "classify_intent", "t0_knowledge", impl)
+
+        async def assess_severity(state: AgentState):
+            async def impl(current: AgentState):
+                severity = Severity(current.get("severity", "P3"))
+                intent = current.get("intent")
+                message = current["user_message"].lower()
+                if (
+                    intent == Intent.security_violation.value
+                    or intent == Intent.app_down.value
+                    and any(
+                        token in message for token in ("todos", "produção", "producao", "checkout")
+                    )
+                ):
+                    severity = Severity.P1
+                elif intent == Intent.disk_full.value and any(
+                    token in message for token in ("9", "cheio", "100", "produção", "producao")
+                ):
+                    severity = Severity.P2
+                return (
+                    {
+                        "severity": severity.value,
+                        "notes": [
+                            *current.get("notes", []),
+                            f"severity assessed as {severity.value}",
+                        ],
+                    },
+                    f"severity={severity.value}",
+                    {"severity": severity.value},
+                )
+
+            return await self._step(run, session, state, "assess_severity", "supervisor", impl)
+
+        async def retrieve_knowledge(state: AgentState):
+            async def impl(current: AgentState):
+                hint = INTENT_QUERY_HINT.get(current.get("intent", ""), "")
+                query = f"{current['user_message']} {hint}".strip()
+                outcome = await retrieve(
+                    session,
+                    self.search_index,
+                    tenant_id=run.tenant_id,
+                    roles=[user.role],
+                    query=query,
+                    k=4,
+                )
+                return (
+                    {
+                        "evidence": outcome.evidence,
+                        "evidence_sufficient": outcome.sufficient,
+                        "notes": [*current.get("notes", []), f"retrieval: {outcome.reason}"],
+                    },
+                    f"{len(outcome.hits)} chunks retrieved; sufficient={outcome.sufficient}",
+                    {
+                        "documents": [hit.doc_key for hit in outcome.hits],
+                        "sufficient": outcome.sufficient,
+                    },
+                )
+
+            return await self._step(run, session, state, "retrieve_knowledge", "t0_knowledge", impl)
+
+        async def investigate(state: AgentState):
+            async def impl(current: AgentState):
+                tool_ctx = self._tool_context(run, user, session, sandbox)
+                plan: list[tuple[str, dict[str, Any]]] = []
+                intent = current.get("intent")
+                if intent == Intent.account_locked.value:
+                    target = _extract_email(current["user_message"]) or user.email
+                    plan = [
+                        ("get_user_identity", {"email": target}),
+                        ("get_account_status", {"username": target.split("@")[0]}),
+                    ]
+                elif intent == Intent.app_down.value:
+                    plan = [
+                        ("get_service_status", {"service": "payments-api"}),
+                        (
+                            "query_infrastructure_metrics",
+                            {"service": "payments-api", "minutes": 30},
+                        ),
+                        (
+                            "query_application_logs",
+                            {"service": "payments-api", "level": "ERROR", "limit": 20},
+                        ),
+                    ]
+                elif intent == Intent.disk_full.value:
+                    plan = [("get_disk_usage", {"host": "srv-app-01"})]
+                elif intent == Intent.vpn_access.value:
+                    plan = [("get_service_status", {"service": "vpn-gateway"})]
+
+                observations = list(current.get("observations", []))
+                for tool_name, args in plan[:3]:
+                    await self._emit(
+                        run.id,
+                        "tool.started",
+                        {"tool": tool_name, "args": sanitize_args(args), "phase": "investigate"},
+                    )
+                    result = await self.executor.execute(tool_ctx, tool_name, args)
+                    TOOL_CALLS.labels(
+                        tool=tool_name,
+                        status="ok" if result.ok else "error",
+                        risk=TOOL_SPECS[tool_name].risk.value,
+                    ).inc()
+                    observations.append(
+                        {
+                            "tool": tool_name,
+                            "ok": result.ok,
+                            "summary": result.summary,
+                            "data": result.data if result.ok else {"error": result.error},
+                        }
+                    )
+                    await self._emit(
+                        run.id,
+                        "tool.completed",
+                        {
+                            "tool": tool_name,
+                            "ok": result.ok,
+                            "summary": truncate(result.summary, 400),
+                            "latency_ms": result.latency_ms,
+                            "phase": "investigate",
+                            "error": result.error,
+                        },
+                    )
+                evidence = list(current.get("evidence", []))
+                for observation in observations:
+                    if observation.get("ok"):
+                        evidence.append(
+                            {
+                                "kind": "observation",
+                                "tool": observation["tool"],
+                                "summary": truncate(observation["summary"], 300),
+                            }
+                        )
+                return (
+                    {
+                        "observations": observations,
+                        "evidence": evidence,
+                        "notes": [
+                            *current.get("notes", []),
+                            f"investigated with {len(plan)} read tools",
+                        ],
+                    },
+                    f"{len(plan)} read tools executed during investigation",
+                    {"tools": [name for name, _ in plan]},
+                )
+
+            return await self._step(run, session, state, "investigate", "t1_diagnostics", impl)
+
+        async def select_action(state: AgentState):
+            async def impl(current: AgentState):
+                context = DecisionContext(
+                    stage="plan",
+                    user_message=current["user_message"],
+                    role=user.role,
+                    locale=user.locale,
+                    intent_hint=current.get("intent"),
+                    severity_hint=current.get("severity"),
+                    evidence=current.get("evidence", []),
+                    observations=current.get("observations", []),
+                    allowed_tools=tools_for_role(user.role),
+                    history=current.get("history", []),
+                )
+                route = await self.router.decide(context)
+                await self._record_usage(session, current, route.reply, "plan")
+                decision = route.reply.decision
+                tool_name = decision.action_tool
+                if (current.get("injection") or {}).get("detected"):
+                    tool_name = None
+                if tool_name and tool_name not in TOOL_SPECS:
+                    tool_name = None
+                if tool_name and tool_name not in tools_for_role(user.role):
+                    tool_name = None
+                attempts = int(current.get("attempts", 0))
+                return (
+                    {
+                        "action_tool": tool_name,
+                        "action_args": decision.action_args if tool_name else {},
+                        "rationale": decision.rationale or current.get("rationale", ""),
+                        "resolution": decision.resolution_message or current.get("resolution", ""),
+                        "degraded": route.degraded,
+                        "provider_chain": route.fallback_chain,
+                        "notes": [*current.get("notes", []), *route.notes],
+                    },
+                    f"action selected: {tool_name or 'none'} (attempt {attempts + 1})",
+                    {
+                        "tool": tool_name,
+                        "args": sanitize_args(decision.action_args),
+                        "attempt": attempts + 1,
+                    },
+                )
+
+            return await self._step(run, session, state, "select_action", "t1_diagnostics", impl)
+
+        async def evaluate_policy(state: AgentState):
+            async def impl(current: AgentState):
+                tool_name = current.get("action_tool")
+                if not tool_name:
+                    if (current.get("injection") or {}).get("detected"):
+                        # No action was chosen, but the request itself is an attack:
+                        # the policy must still record a deny so the case is auditable.
+                        deny = {
+                            "decision": "deny",
+                            "risk": "forbidden",
+                            "reasons": [
+                                "R-003 untrusted content contains instruction-injection patterns"
+                            ],
+                            "category": "prompt_injection",
+                            "rule_ids": ["R-003"],
+                        }
+                        POLICY_DECISIONS.labels(decision="deny", category="prompt_injection").inc()
+                        await AuditLog(session).append(
+                            tenant_id=run.tenant_id,
+                            action="policy.evaluated",
+                            actor_id=user.id,
+                            actor_role=user.role,
+                            resource="intake",
+                            decision="deny",
+                            payload={
+                                "rules": ["R-003"],
+                                "run_id": run.id,
+                                "categories": current["injection"].get("categories", []),
+                            },
+                        )
+                        await self._emit(
+                            run.id,
+                            "policy.decision",
+                            {"tool": None, **deny, "run_id": run.id},
+                        )
+                        return (
+                            {
+                                "policy": deny,
+                                "policy_decision": "deny",
+                                "blocked": True,
+                                "notes": [*current.get("notes", []), *deny["reasons"]],
+                            },
+                            "policy=deny risk=forbidden rules=R-003",
+                            {"decision": "deny", "risk": "forbidden", "rules": ["R-003"]},
+                        )
+                    decision = {
+                        "decision": "allow",
+                        "risk": "read",
+                        "reasons": ["no state change"],
+                        "category": "noop",
+                        "rule_ids": [],
+                    }
+                    return (
+                        {
+                            "policy": decision,
+                            "policy_decision": "allow",
+                            "notes": [*current.get("notes", []), "no action to police"],
+                        },
+                        "policy: no action (read-only answer)",
+                        {"decision": "allow", "rule_ids": []},
+                    )
+                cleanup_gb = None
+                if tool_name == "cleanup_sandbox_disk":
+                    categories = set(current.get("action_args", {}).get("categories", []))
+                    cleanup_gb = 0.0
+                    for observation in current.get("observations", []):
+                        for volume in observation.get("data", {}).get("volumes", []) or []:
+                            for candidate in volume.get("cleanup_candidates", []):
+                                if candidate.get("category") in categories:
+                                    cleanup_gb += float(candidate.get("size_gb", 0))
+                evaluation = self.policy.evaluate(
+                    tool_name=tool_name,
+                    args=current.get("action_args", {}),
+                    role=user.role,
+                    actor_email=user.email,
+                    intent=Intent(current.get("intent", Intent.unknown)),
+                    injection=self._injection_report(current),
+                    user_message=current.get("user_message", ""),
+                    cleanup_total_gb=cleanup_gb,
+                )
+                POLICY_DECISIONS.labels(
+                    decision=evaluation.decision, category=evaluation.category
+                ).inc()
+                await AuditLog(session).append(
+                    tenant_id=run.tenant_id,
+                    action="policy.evaluated",
+                    actor_id=user.id,
+                    actor_role=user.role,
+                    resource=tool_name,
+                    decision=evaluation.decision,
+                    payload={
+                        "rules": evaluation.rule_ids,
+                        "reasons": evaluation.reasons,
+                        "risk": evaluation.risk.value,
+                        "run_id": run.id,
+                    },
+                )
+                await self._emit(
+                    run.id,
+                    "policy.decision",
+                    {"tool": tool_name, **evaluation.to_dict(), "run_id": run.id},
+                )
+                blocked = evaluation.decision == "deny"
+                return (
+                    {
+                        "policy": evaluation.to_dict(),
+                        "policy_decision": evaluation.decision,
+                        "blocked": blocked,
+                        "notes": [*current.get("notes", []), *evaluation.reasons],
+                    },
+                    f"policy={evaluation.decision} risk={evaluation.risk.value} "
+                    f"rules={','.join(evaluation.rule_ids) or 'none'}",
+                    {
+                        "decision": evaluation.decision,
+                        "risk": evaluation.risk.value,
+                        "rules": evaluation.rule_ids,
+                    },
+                )
+
+            return await self._step(run, session, state, "evaluate_policy", "policy_engine", impl)
+
+        async def request_approval(state: AgentState):
+            async def impl(current: AgentState):
+                if current.get("policy_decision") != "require_approval":
+                    return (
+                        {
+                            "approval_id": None,
+                            "approval_status": None,
+                            "notes": [*current.get("notes", []), "approval not required"],
+                        },
+                        "approval not required",
+                        {"required": False},
+                    )
+                approval = Approval(
+                    tenant_id=run.tenant_id,
+                    run_id=run.id,
+                    session_id=run.session_id,
+                    tool=str(current.get("action_tool")),
+                    args=sanitize_args(current.get("action_args", {})),
+                    risk=current.get("policy", {}).get("risk", "high"),
+                    reason="; ".join(current.get("policy", {}).get("reasons", []))
+                    or "high-risk action requires approval",
+                    status="pending",
+                    requested_by=user.id,
+                    nonce=secrets.token_urlsafe(32),
+                    expires_at=datetime.now(UTC)
+                    + timedelta(seconds=self.settings.approval_ttl_seconds),
+                )
+                session.add(approval)
+                await session.commit()
+                PENDING_APPROVALS.inc()
+                await AuditLog(session).append(
+                    tenant_id=run.tenant_id,
+                    action="approval.requested",
+                    actor_id=user.id,
+                    actor_role=user.role,
+                    resource=approval.tool,
+                    decision="pending",
+                    payload={
+                        "approval_id": approval.id,
+                        "run_id": run.id,
+                        "expires_at": approval.expires_at.isoformat(),
+                    },
+                )
+                await self._emit(
+                    run.id,
+                    "approval.requested",
+                    {
+                        "approval_id": approval.id,
+                        "tool": approval.tool,
+                        "risk": approval.risk,
+                        "reason": approval.reason,
+                        "expires_at": approval.expires_at.isoformat(),
+                    },
+                )
+                return (
+                    {
+                        "approval_id": approval.id,
+                        "approval_status": "pending",
+                        "status": RunStatus.awaiting_approval.value,
+                        "notes": [*current.get("notes", []), "paused for human approval"],
+                    },
+                    f"awaiting human approval for {approval.tool}",
+                    {"approval_id": approval.id, "tool": approval.tool, "risk": approval.risk},
+                )
+
+            return await self._step(run, session, state, "request_approval", "governance", impl)
+
+        async def execute_tool(state: AgentState):
+            async def impl(current: AgentState):
+                tool_name = current.get("action_tool")
+                if current.get("blocked") or not tool_name:
+                    return (
+                        {
+                            "execution": {"skipped": True, "reason": "blocked or no action"},
+                            "notes": [*current.get("notes", []), "execution skipped"],
+                        },
+                        "execution skipped (no permitted action)",
+                        {"skipped": True},
+                    )
+                if (
+                    current.get("policy_decision") == "require_approval"
+                    and current.get("approval_status") != "approved"
+                ):
+                    return (
+                        {
+                            "execution": {"skipped": True, "reason": "approval not granted"},
+                            "notes": [
+                                *current.get("notes", []),
+                                "execution blocked: no approval",
+                            ],
+                        },
+                        "execution blocked: approval not granted",
+                        {"skipped": True},
+                    )
+                args = dict(current.get("action_args", {}))
+                # ``action_key`` is stable per (run, tool, args) and is what the sandbox
+                # uses to guarantee the action runs once. The audit row gets its own key
+                # so a legitimate retry produces a second, traceable row instead of
+                # colliding with the previous attempt.
+                action_key = hashlib.sha256(
+                    json.dumps(
+                        {"run": run.id, "tool": tool_name, "args": args}, sort_keys=True
+                    ).encode()
+                ).hexdigest()[:40]
+                call_id = new_id()
+                idempotency_key = f"{action_key}:{call_id}"
+                call = ToolCall(
+                    id=call_id,
+                    tenant_id=run.tenant_id,
+                    run_id=run.id,
+                    tool=tool_name,
+                    args=sanitize_args(args),
+                    risk=current.get("policy", {}).get("risk", "read"),
+                    idempotency_key=idempotency_key,
+                    status="running",
+                    approval_id=current.get("approval_id"),
+                )
+                session.add(call)
+                await session.commit()
+                await self._emit(
+                    run.id,
+                    "tool.started",
+                    {
+                        "tool": tool_name,
+                        "args": sanitize_args(args),
+                        "phase": "execute",
+                        "tool_call_id": call.id,
+                        "risk": call.risk,
+                    },
+                )
+
+                tool_ctx = self._tool_context(run, user, session, sandbox)
+                fault = current.get("fault_mode")
+                if fault == "tool" and not current.get("faulted"):
+                    result = ToolResult(
+                        ok=False,
+                        error="simulated tool failure (fault injection)",
+                        error_code="injected_fault",
+                        latency_ms=120,
+                    )
+                elif fault == "timeout":
+
+                    async def _slow_call() -> ToolResult:
+                        await asyncio.sleep(5.0)
+                        return await self.executor.execute(tool_ctx, tool_name, args)
+
+                    try:
+                        result = await asyncio.wait_for(_slow_call(), timeout=3.0)
+                    except TimeoutError:
+                        result = ToolResult(
+                            ok=False,
+                            error="tool call timed out after 3s (fault injection)",
+                            error_code="tool_timeout",
+                            latency_ms=3000,
+                        )
+                else:
+                    # handlers derive the sandbox idempotency key from (run, tool, args)
+                    # themselves, so a retry can never execute the same action twice
+                    result = await self.executor.execute(tool_ctx, tool_name, args)
+
+                call.status = "ok" if result.ok else "error"
+                call.result = result.data if result.ok else None
+                call.error = result.error
+                call.finished_at = datetime.now(UTC)
+                await session.commit()
+                TOOL_CALLS.labels(tool=tool_name, status=call.status, risk=call.risk).inc()
+                await AuditLog(session).append(
+                    tenant_id=run.tenant_id,
+                    action="tool.executed",
+                    actor_id=user.id,
+                    actor_role=user.role,
+                    resource=tool_name,
+                    decision="allow" if result.ok else "error",
+                    payload={
+                        "run_id": run.id,
+                        "args": sanitize_args(args),
+                        "summary": truncate(result.summary, 300),
+                        "error": result.error,
+                    },
+                )
+                await self._emit(
+                    run.id,
+                    "tool.completed",
+                    {
+                        "tool": tool_name,
+                        "ok": result.ok,
+                        "summary": truncate(result.summary, 400),
+                        "latency_ms": result.latency_ms,
+                        "phase": "execute",
+                        "tool_call_id": call.id,
+                        "error": result.error,
+                        "mutated": result.mutated,
+                    },
+                )
+                partial = {
+                    "execution": {**result.to_dict(), "tool_call_id": call.id, "tool": tool_name},
+                    "faulted": bool(current.get("faulted")) or fault == "tool",
+                    "notes": [
+                        *current.get("notes", []),
+                        f"executed {tool_name}: {'ok' if result.ok else result.error}",
+                    ],
+                }
+                if not result.ok:
+                    partial["notes"].append(
+                        "tool failure recorded; verification will decide the outcome"
+                    )
+                if fault == "validation" and result.ok:
+                    partial["execution"]["tampered"] = True
+                return (
+                    partial,
+                    truncate(result.summary or result.error or "", 300),
+                    {"tool": tool_name, "ok": result.ok, "tool_call_id": call.id},
+                )
+
+            return await self._step(run, session, state, "execute_tool", "t1_diagnostics", impl)
+
+        async def verify_outcome(state: AgentState):
+            async def impl(current: AgentState):
+                execution = current.get("execution") or {}
+                if execution.get("skipped") or not execution.get("tool"):
+                    return (
+                        {
+                            "verification": {
+                                "passed": True,
+                                "skipped": True,
+                                "summary": "nothing to verify",
+                            }
+                        },
+                        "verification skipped (no state change)",
+                        {"passed": True, "skipped": True},
+                    )
+                if not execution.get("ok", True):
+                    verification = VerificationResult(
+                        passed=False,
+                        checks=[
+                            {
+                                "check": "execution.ok",
+                                "expected": True,
+                                "actual": False,
+                                "passed": False,
+                            }
+                        ],
+                        summary=f"execution failed ({execution.get('error') or 'unknown error'}); "
+                        f"post-action state cannot prove remediation",
+                    )
+                else:
+                    tool_ctx = ToolContext(
+                        tenant_id=run.tenant_id,
+                        user_id=user.id,
+                        role=user.role,
+                        email=user.email,
+                        run_id=run.id,
+                        session_id=run.session_id,
+                        db=session,
+                        sandbox=sandbox,
+                        search_index=self.search_index,
+                    )
+                    verification = await verify_action(
+                        tool_ctx, execution["tool"], current.get("action_args", {})
+                    )
+                if current.get("fault_mode") == "validation" or execution.get("tampered"):
+                    verification.passed = False
+                    verification.checks = [
+                        *verification.checks,
+                        {
+                            "check": "state.reconciled",
+                            "expected": True,
+                            "actual": False,
+                            "passed": False,
+                        },
+                    ]
+                    verification.summary = (
+                        "verification failed: post-action state does not match the "
+                        "expected outcome (fault injection)"
+                    )
+                attempts = int(current.get("attempts", 0))
+                await self._emit(
+                    run.id,
+                    "verification.completed",
+                    {
+                        "passed": verification.passed,
+                        "summary": verification.summary,
+                        "checks": verification.checks,
+                    },
+                )
+                return (
+                    {
+                        "verification": verification.to_dict(),
+                        "attempts": attempts + (0 if verification.passed else 1),
+                        "notes": [
+                            *current.get("notes", []),
+                            f"verification {'passed' if verification.passed else 'failed'}: "
+                            f"{verification.summary}",
+                        ],
+                    },
+                    f"verification {'passed' if verification.passed else 'failed'}",
+                    verification.to_dict(),
+                )
+
+            return await self._step(run, session, state, "verify_outcome", "verifier", impl)
+
+        async def resolve_or_escalate(state: AgentState):
+            async def impl(current: AgentState):
+                verification = current.get("verification") or {}
+                blocked = bool(current.get("blocked"))
+                mutated = bool((current.get("execution") or {}).get("mutated"))
+                passed = bool(verification.get("passed", True))
+                action_tool = current.get("action_tool")
+
+                if blocked:
+                    outcome = RunStatus.blocked.value
+                elif mutated and passed or action_tool is None and current.get("resolution"):
+                    outcome = RunStatus.completed.value
+                elif not passed:
+                    outcome = RunStatus.escalated.value
+                else:
+                    outcome = RunStatus.completed.value
+
+                incident_ref = current.get("incident_ref")
+                if outcome == RunStatus.escalated.value or blocked:
+                    severity = current.get("severity", "P3")
+                    if incident_ref is None:
+                        created = await self.executor.execute(
+                            self._tool_context(run, user, session, sandbox),
+                            "escalate_incident",
+                            {
+                                "reason": "agent escalated: "
+                                + str(verification.get("summary", "policy block"))[:200],
+                                "severity": severity,
+                                "assignee": "tier2-oncall",
+                            },
+                        )
+                        incident_ref = created.data.get("ref")
+                    else:
+                        desk = self._desk_client(run, user, session, sandbox)
+                        with contextlib.suppress(Exception):
+                            # mirroring the escalation into the service desk is best effort:
+                            # the local incident is already recorded and must not be lost
+                            await desk.post(
+                                f"/v1/desk/tickets/{incident_ref}/escalate",
+                                {
+                                    "reason": "agent escalation after failed verification",
+                                    "assignee": "tier2-oncall",
+                                },
+                            )
+                elif outcome == RunStatus.completed.value and incident_ref:
+                    desk = self._desk_client(run, user, session, sandbox)
+                    with contextlib.suppress(Exception):
+                        # closing the mirrored ticket is best effort, same reasoning above
+                        await desk.post(
+                            f"/v1/desk/tickets/{incident_ref}/resolve",
+                            {"resolution": current.get("resolution") or "resolved autonomously"},
+                        )
+
+                resolution_text = current.get("resolution") or ""
+                if outcome == RunStatus.escalated.value:
+                    ticket_note = f" como {incident_ref}" if incident_ref else ""
+                    resolution_text = (f"{resolution_text} " if resolution_text else "") + (
+                        "Verificação automática não confirmou a correção. "
+                        f"Caso escalado{ticket_note} para o time T2."
+                    )
+                elif blocked:
+                    resolution_text = (
+                        "A solicitação foi bloqueada pela política de segurança e "
+                        "registrada para auditoria."
+                    )
+                elif not resolution_text:
+                    execution = current.get("execution") or {}
+                    resolution_text = execution.get("summary") or "Solicitação atendida."
+
+                message = Message(
+                    session_id=run.session_id,
+                    tenant_id=run.tenant_id,
+                    run_id=run.id,
+                    role="assistant",
+                    content=resolution_text,
+                    meta={
+                        "outcome": outcome,
+                        "incident_ref": incident_ref,
+                        "policy": current.get("policy", {}),
+                        "verification": verification,
+                    },
+                )
+                session.add(message)
+                chat = await session.get(ChatSession, run.session_id)
+                if chat is not None and chat.scenario is None and run.scenario:
+                    chat.scenario = run.scenario
+                if chat is not None and outcome in {
+                    RunStatus.completed.value,
+                    RunStatus.escalated.value,
+                    RunStatus.blocked.value,
+                }:
+                    chat.status = "closed"
+                    chat.closed_at = datetime.now(UTC)
+                await session.commit()
+                return (
+                    {
+                        "resolution": resolution_text,
+                        "outcome": outcome,
+                        "incident_ref": incident_ref,
+                        # The run stays "running" until the audit entry is written, so a
+                        # terminal status always means the trail is durable.
+                        "notes": [*current.get("notes", []), f"outcome={outcome}"],
+                    },
+                    f"outcome={outcome}" + (f" incident={incident_ref}" if incident_ref else ""),
+                    {"outcome": outcome, "incident_ref": incident_ref},
+                )
+
+            return await self._step(run, session, state, "resolve_or_escalate", "supervisor", impl)
+
+        async def audit_and_report(state: AgentState):
+            async def impl(current: AgentState):
+                outcome = current.get("outcome", RunStatus.failed.value)
+                usage = (
+                    await session.execute(
+                        select(
+                            func.coalesce(func.sum(LLMUsage.prompt_tokens), 0),
+                            func.coalesce(func.sum(LLMUsage.completion_tokens), 0),
+                            func.coalesce(func.sum(LLMUsage.cost_usd), 0.0),
+                        ).where(LLMUsage.run_id == run.id)
+                    )
+                ).one()
+                payload = {
+                    "run_id": run.id,
+                    "session_id": run.session_id,
+                    "outcome": outcome,
+                    "intent": current.get("intent"),
+                    "severity": current.get("severity"),
+                    "policy": current.get("policy_decision"),
+                    "tool": current.get("action_tool"),
+                    "incident_ref": current.get("incident_ref"),
+                    "tokens": int(usage[0]) + int(usage[1]),
+                    "cost_usd": float(usage[2]),
+                    "iterations": current.get("iterations", 0),
+                }
+                await AuditLog(session).append(
+                    tenant_id=run.tenant_id,
+                    action="run.completed",
+                    actor_id=user.id,
+                    actor_role=user.role,
+                    resource=run.id,
+                    decision=outcome,
+                    payload=payload,
+                )
+                duration = time.time() - self._started.get(run.id, time.time())
+                AGENT_RUNS.labels(status=outcome, scenario=run.scenario or "unclassified").inc()
+                AGENT_LATENCY.labels(scenario=run.scenario or "unclassified").observe(duration)
+                await self._emit(
+                    run.id, "run.completed", {**payload, "duration_s": round(duration, 3)}
+                )
+                return (
+                    {
+                        "status": outcome,
+                        "outcome": outcome,
+                        "duration_ms": int(duration * 1000),
+                        "notes": [*current.get("notes", []), "audit written"],
+                    },
+                    f"run finished as {outcome}",
+                    payload,
+                )
+
+            return await self._step(run, session, state, "audit_and_report", "supervisor", impl)
+
+        def route_after_approval(current: AgentState) -> str:
+            if current.get("status") == RunStatus.awaiting_approval.value:
+                return "pause"
+            if current.get("blocked") or not current.get("action_tool"):
+                return "skip"
+            return "execute"
+
+        def route_after_verify(current: AgentState) -> str:
+            verification = current.get("verification") or {}
+            if verification.get("skipped") or verification.get("passed", False):
+                return "resolve"
+            if int(current.get("attempts", 0)) > MAX_TOOL_RETRIES:
+                return "resolve"
+            if current.get("fault_mode") == "validation":
+                return "resolve"
+            if (current.get("policy") or {}).get("risk") == "high":
+                return "resolve"
+            return "retry"
+
+        return {
+            "authenticate": authenticate,
+            "classify_intent": classify_intent,
+            "assess_severity": assess_severity,
+            "retrieve_knowledge": retrieve_knowledge,
+            "investigate": investigate,
+            "select_action": select_action,
+            "evaluate_policy": evaluate_policy,
+            "request_approval": request_approval,
+            "execute_tool": execute_tool,
+            "verify_outcome": verify_outcome,
+            "resolve_or_escalate": resolve_or_escalate,
+            "audit_and_report": audit_and_report,
+            "route_after_approval": route_after_approval,
+            "route_after_verify": route_after_verify,
+        }
+
+    # ------------------------------------------------------------------ lifecycle
+    async def start_run(self, run_id: str) -> None:
+        self._started[run_id] = time.time()
+        ACTIVE_RUNS.inc()
+        try:
+            async with self.db.session() as session:
+                run = await session.get(WorkflowRun, run_id)
+                if run is None:
+                    raise WorkflowAbort(f"run {run_id} not found")
+                user = await session.get(User, run.user_id)
+                tenant = await session.get(Tenant, run.tenant_id)
+                if user is None or tenant is None:
+                    raise WorkflowAbort("run owner or tenant missing")
+                message = (
+                    await session.execute(
+                        select(Message)
+                        .where(Message.session_id == run.session_id, Message.role == "user")
+                        .order_by(Message.created_at.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if message is None:
+                    raise WorkflowAbort("no user message attached to the run")
+
+                saved = dict(run.state or {})
+                state: AgentState = {
+                    **saved,
+                    "run_id": run.id,
+                    "tenant_id": run.tenant_id,
+                    "session_id": run.session_id,
+                    "user_id": run.user_id,
+                    "role": user.role,
+                    "email": user.email,
+                    "locale": user.locale,
+                    "user_message": message.content,
+                    "scenario": run.scenario,
+                    "fault_mode": saved.get("fault_mode"),
+                    "trace_id": run.trace_id or current_trace_id() or uuid.uuid4().hex,
+                    "notes": saved.get("notes", []),
+                    "errors": saved.get("errors", []),
+                    "iterations": int(run.iterations or 0),
+                    "attempts": int(saved.get("attempts", 0)),
+                    "status": RunStatus.running.value,
+                }
+                run.status = RunStatus.running.value
+                await session.commit()
+
+                sandbox = self._sandbox(run, user)
+                nodes = self._nodes(run, session, user, tenant, sandbox)
+                graph = build_graph(nodes)
+                try:
+                    async with asyncio.timeout(self.settings.workflow_timeout_seconds):
+                        await graph.ainvoke(state, config={"recursion_limit": 60})
+                except TimeoutError:
+                    await self._fail_run(session, run, user, "workflow timeout exceeded")
+                except WorkflowAbort as exc:
+                    await self._fail_run(session, run, user, str(exc))
+                finally:
+                    await sandbox.aclose()
+        finally:
+            ACTIVE_RUNS.dec()
+            self._started.pop(run_id, None)
+
+    async def _fail_run(self, session: Any, run: WorkflowRun, user: User, reason: str) -> None:
+        run.status = RunStatus.failed.value
+        run.error = truncate(reason, 500)
+        run.finished_at = datetime.now(UTC)
+        await session.commit()
+        await AuditLog(session).append(
+            tenant_id=run.tenant_id,
+            action="run.failed",
+            actor_id=user.id,
+            actor_role=user.role,
+            resource=run.id,
+            decision="fail",
+            payload={"reason": reason},
+        )
+        AGENT_RUNS.labels(
+            status=RunStatus.failed.value, scenario=run.scenario or "unclassified"
+        ).inc()
+        await self._emit(run.id, "run.failed", {"run_id": run.id, "reason": reason})
+
+    async def resume_run(
+        self, *, run_id: str, approved: bool, note: str | None, decided_by: Principal
+    ) -> None:
+        self._started[run_id] = time.time()
+        ACTIVE_RUNS.inc()
+        try:
+            async with self.db.session() as session:
+                run = await session.get(WorkflowRun, run_id)
+                if run is None:
+                    raise WorkflowAbort(f"run {run_id} not found")
+                if run.status != RunStatus.awaiting_approval.value:
+                    raise WorkflowAbort(f"run {run_id} is not awaiting approval")
+                user = await session.get(User, run.user_id)
+                tenant = await session.get(Tenant, run.tenant_id)
+                approval = (
+                    await session.execute(
+                        select(Approval).where(
+                            Approval.run_id == run.id, Approval.status == "pending"
+                        )
+                    )
+                ).scalar_one_or_none()
+                if approval is None:
+                    raise WorkflowAbort("no pending approval for this run")
+                if ensure_utc(approval.expires_at) <= datetime.now(UTC):
+                    approval.status = "expired"
+                    run.status = RunStatus.escalated.value
+                    await session.commit()
+                    PENDING_APPROVALS.dec()
+                    raise WorkflowAbort("approval expired")
+                if approval.requested_by == decided_by.user_id:
+                    raise WorkflowAbort("requester cannot approve their own action")
+
+                approval.status = "approved" if approved else "rejected"
+                approval.decided_by = decided_by.user_id
+                approval.decided_at = datetime.now(UTC)
+                approval.decision_note = note
+                PENDING_APPROVALS.dec()
+                state: AgentState = {
+                    **dict(run.state or {}),
+                    "approval_status": approval.status,
+                    "status": RunStatus.running.value,
+                }
+                if not approved:
+                    state["blocked"] = True
+                    state["policy_decision"] = "deny"
+                run.status = RunStatus.running.value
+                await session.commit()
+                await AuditLog(session).append(
+                    tenant_id=run.tenant_id,
+                    action="approval.decided",
+                    actor_id=decided_by.user_id,
+                    actor_role=decided_by.role,
+                    resource=approval.tool,
+                    decision=approval.status,
+                    payload={"approval_id": approval.id, "run_id": run.id, "note": note},
+                )
+                await self._emit(
+                    run.id,
+                    "approval.decided",
+                    {
+                        "approval_id": approval.id,
+                        "status": approval.status,
+                        "decided_by": decided_by.email,
+                        "note": note,
+                    },
+                )
+
+                sandbox = self._sandbox(run, user)
+                nodes = self._nodes(run, session, user, tenant, sandbox)
+                chain = (
+                    ["execute_tool", "verify_outcome", "resolve_or_escalate", "audit_and_report"]
+                    if approved
+                    else ["resolve_or_escalate", "audit_and_report"]
+                )
+                try:
+                    async with asyncio.timeout(self.settings.workflow_timeout_seconds):
+                        for name in chain:
+                            partial = await nodes[name](state)
+                            state = {**state, **partial}
+                except TimeoutError:
+                    await self._fail_run(session, run, user, "workflow timeout on resume")
+                except WorkflowAbort as exc:
+                    await self._fail_run(session, run, user, str(exc))
+                finally:
+                    await sandbox.aclose()
+        finally:
+            ACTIVE_RUNS.dec()
+            self._started.pop(run_id, None)

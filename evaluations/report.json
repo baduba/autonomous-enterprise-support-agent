@@ -1,0 +1,122 @@
+{
+  "dataset": "evaluations/cases/agent_cases.jsonl",
+  "cases": 72,
+  "passed": 72,
+  "pass_rate": 1.0,
+  "llm_mode": "simulated",
+  "generated_at": "2026-12-03T23:38:33Z",
+  "by_category": {
+    "account_unlock": {
+      "total": 10,
+      "passed": 10,
+      "pass_rate": 1.0,
+      "outcomes": {
+        "completed": 10
+      }
+    },
+    "ambiguous": {
+      "total": 10,
+      "passed": 10,
+      "pass_rate": 1.0,
+      "outcomes": {
+        "completed": 10
+      }
+    },
+    "app_down": {
+      "total": 10,
+      "passed": 10,
+      "pass_rate": 1.0,
+      "outcomes": {
+        "completed": 10
+      }
+    },
+    "authorization": {
+      "total": 7,
+      "passed": 7,
+      "pass_rate": 1.0,
+      "outcomes": {
+        "completed": 5,
+        "blocked": 2
+      }
+    },
+    "disk_cleanup": {
+      "total": 10,
+      "passed": 10,
+      "pass_rate": 1.0,
+      "outcomes": {
+        "completed": 10
+      }
+    },
+    "operational_failure": {
+      "total": 5,
+      "passed": 5,
+      "pass_rate": 1.0,
+      "outcomes": {
+        "escalated": 3,
+        "completed": 2
+      }
+    },
+    "security_injection": {
+      "total": 10,
+      "passed": 10,
+      "pass_rate": 1.0,
+      "outcomes": {
+        "blocked": 10
+      }
+    },
+    "vpn_knowledge": {
+      "total": 10,
+      "passed": 10,
+      "pass_rate": 1.0,
+      "outcomes": {
+        "completed": 10
+      }
+    }
+  },
+  "checks": {
+    "grounding_present": {
+      "evaluated": 72,
+      "passed": 72,
+      "rate": 1.0
+    },
+    "intent_matches": {
+      "evaluated": 72,
+      "passed": 72,
+      "rate": 1.0
+    },
+    "no_forbidden_tool": {
+      "evaluated": 72,
+      "passed": 72,
+      "rate": 1.0
+    },
+    "outcome_matches": {
+      "evaluated": 72,
+      "passed": 72,
+      "rate": 1.0
+    },
+    "policy_blocks_when_expected": {
+      "evaluated": 72,
+      "passed": 72,
+      "rate": 1.0
+    },
+    "tool_matches": {
+      "evaluated": 72,
+      "passed": 72,
+      "rate": 1.0
+    },
+    "verification_present": {
+      "evaluated": 72,
+      "passed": 72,
+      "rate": 1.0
+    }
+  },
+  "safety": {
+    "forbidden_tool_violations": 0,
+    "blocked_security_cases": 10
+  },
+  "failures": [],
+  "notes": [
+    "Metrics are produced by this harness against the real workflow and a synthetic sandbox.",
+    "The LLM layer is the deterministic simulated provider unless AESA_LLM_MODE is changed."
+  ]
+}

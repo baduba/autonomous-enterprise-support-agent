@@ -1,0 +1,187 @@
+# Local, self-contained environment. Everything runs on synthetic data.
+# Observability is opt-in through the "observability" profile.
+name: aesa
+
+x-api-env: &api-env
+  AESA_ENV: ${AESA_ENV:-development}
+  AESA_DEMO_MODE: ${AESA_DEMO_MODE:-true}
+  AESA_DEMO_PASSWORD: ${AESA_DEMO_PASSWORD:-demo-only-ChangeMe1}
+  AESA_DATABASE_URL: postgresql+asyncpg://aesa:${POSTGRES_PASSWORD:-aesa_local_only}@postgres:5432/aesa
+  AESA_REDIS_URL: redis://redis:6379/0
+  AESA_SEARCH_BACKEND: ${AESA_SEARCH_BACKEND:-memory}
+  AESA_SANDBOX_BASE_URL: http://sandbox:8081
+  AESA_SANDBOX_SERVICE_TOKEN: ${AESA_SANDBOX_SERVICE_TOKEN:-local-sandbox-token-change-me}
+  AESA_JWT_SECRET: ${AESA_JWT_SECRET:-local-jwt-secret-change-me-please-32chars}
+  AESA_CORS_ORIGINS: ${AESA_CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+  AESA_LLM_MODE: ${AESA_LLM_MODE:-simulated}
+  AESA_LLM_CLI_COMMAND: ${AESA_LLM_CLI_COMMAND:-}
+  AESA_OTEL_ENABLED: ${AESA_OTEL_ENABLED:-false}
+  AESA_OTEL_ENDPOINT: http://otel-collector:4318
+  AESA_BUDGET_USER_USD_MONTH: ${AESA_BUDGET_USER_USD_MONTH:-5}
+  AESA_BUDGET_TENANT_USD_MONTH: ${AESA_BUDGET_TENANT_USD_MONTH:-50}
+  AESA_RUN_DISPATCH: ${AESA_RUN_DISPATCH:-queue}
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: aesa
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aesa_local_only}
+      POSTGRES_DB: aesa
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aesa -d aesa"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  sandbox:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/sandbox.Dockerfile
+    environment:
+      AESA_SANDBOX_SERVICE_TOKEN: ${AESA_SANDBOX_SERVICE_TOKEN:-local-sandbox-token-change-me}
+      AESA_SANDBOX_DATABASE_URL: sqlite+aiosqlite:////app/data/sandbox.db
+      AESA_JWT_SECRET: ${AESA_JWT_SECRET:-local-jwt-secret-change-me-please-32chars}
+      AESA_DEMO_PASSWORD: ${AESA_DEMO_PASSWORD:-demo-only-ChangeMe1}
+    volumes:
+      - sandbox-data:/app/data
+    expose:
+      - "8081"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8081/healthz', timeout=2).status==200 else 1)"]
+      interval: 15s
+      timeout: 4s
+      retries: 10
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/api.Dockerfile
+    environment: *api-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      sandbox:
+        condition: service_healthy
+    ports:
+      - "${AESA_API_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=3).status==200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/worker.Dockerfile
+    environment:
+      <<: *api-env
+      AESA_RUN_DISPATCH: ${AESA_RUN_DISPATCH:-queue}
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  web:
+    build:
+      context: apps/web
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: ${AESA_PUBLIC_API_URL:-http://localhost:8080/api/v1}
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${AESA_WEB_PORT:-3000}:3000"
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- observability
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    profiles: ["observability"]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=3d
+      - --web.enable-lifecycle
+    volumes:
+      - ./observability/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "${AESA_PROMETHEUS_PORT:-9090}:9090"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+  tempo:
+    image: grafana/tempo:2.7.1
+    profiles: ["observability"]
+    command: ["-config.file=/etc/tempo/tempo.yml"]
+    volumes:
+      - ./observability/tempo/tempo.yml:/etc/tempo/tempo.yml:ro
+      - tempo-data:/var/tempo
+    expose:
+      - "3200"
+      - "4317"
+      - "4318"
+    restart: unless-stopped
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.118.0
+    profiles: ["observability"]
+    command: ["--config=/etc/otel/otel-collector.yml"]
+    volumes:
+      - ./observability/otel/otel-collector.yml:/etc/otel/otel-collector.yml:ro
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+    depends_on:
+      - tempo
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.5.0
+    profiles: ["observability"]
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-demo-only-ChangeMe1}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "${AESA_GRAFANA_PORT:-3001}:3000"
+    depends_on:
+      - prometheus
+      - tempo
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  redis-data:
+  sandbox-data:
+  prometheus-data:
+  tempo-data:
+  grafana-data:

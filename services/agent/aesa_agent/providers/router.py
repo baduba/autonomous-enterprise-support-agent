@@ -1,0 +1,179 @@
+from __future__ import annotations
+
+import hashlib
+import time
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from aesa_core.config import Settings
+
+from .base import DecisionContext, LLMProvider, LLMReply, ProviderError
+from .cli_chat import CliChatProvider
+from .litellm_provider import LiteLLMProvider
+from .simulated import SimulatedProvider
+
+
+class LLMCache(Protocol):
+    async def get(self, key: str) -> LLMReply | None: ...
+    async def set(self, key: str, value: LLMReply, ttl: int) -> None: ...
+
+
+class InMemoryLLMCache:
+    def __init__(self) -> None:
+        self._items: dict[str, tuple[float, LLMReply]] = {}
+
+    async def get(self, key: str) -> LLMReply | None:
+        item = self._items.get(key)
+        if not item:
+            return None
+        expires_at, value = item
+        if expires_at < time.time():
+            self._items.pop(key, None)
+            return None
+        return value
+
+    async def set(self, key: str, value: LLMReply, ttl: int) -> None:
+        if len(self._items) > 2000:
+            self._items.clear()
+        self._items[key] = (time.time() + ttl, value)
+
+
+@dataclass
+class CircuitBreaker:
+    threshold: int = 3
+    cooldown_seconds: int = 60
+    failures: int = 0
+    opened_at: float | None = None
+
+    @property
+    def is_open(self) -> bool:
+        if self.opened_at is None:
+            return False
+        if time.time() - self.opened_at >= self.cooldown_seconds:
+            self.opened_at = None
+            self.failures = 0
+            return False
+        return True
+
+    def record_failure(self) -> None:
+        self.failures += 1
+        if self.failures >= self.threshold:
+            self.opened_at = time.time()
+
+    def record_success(self) -> None:
+        self.failures = 0
+        self.opened_at = None
+
+
+@dataclass
+class RouteResult:
+    reply: LLMReply
+    provider_name: str
+    degraded: bool = False
+    notes: list[str] = field(default_factory=list)
+    fallback_chain: list[str] = field(default_factory=list)
+
+
+class LLMRouter:
+    """Model routing, caching, budget guard and provider fallback.
+
+    The router never decides policy; it only chooses which reasoning backend to use
+    and records usage. When every real provider fails or the budget is exhausted it
+    degrades to the simulated provider and says so explicitly.
+    """
+
+    def __init__(self, settings: Settings, cache: LLMCache | None = None):
+        self.settings = settings
+        self.cache = cache or InMemoryLLMCache()
+        self._breakers: dict[str, CircuitBreaker] = {}
+        self._simulated = SimulatedProvider()
+        self._providers: list[LLMProvider] = self._build_providers()
+
+    def _build_providers(self) -> list[LLMProvider]:
+        mode = self.settings.llm_mode.lower()
+        if mode == "litellm":
+            return [
+                LiteLLMProvider(
+                    model,
+                    timeout=self.settings.llm_timeout_seconds,
+                    max_tokens=self.settings.llm_max_output_tokens,
+                )
+                for model in self.settings.allowed_models
+            ]
+        if mode == "cli":
+            return [
+                CliChatProvider(
+                    self.settings.llm_cli_command, timeout=self.settings.llm_cli_timeout_seconds
+                )
+            ]
+        return []
+
+    def _model_for_stage(self, context: DecisionContext) -> str:
+        models = self.settings.allowed_models or ["simulated/deterministic"]
+        if context.stage == "classify":
+            return models[0]
+        return models[-1]
+
+    @staticmethod
+    def _cache_key(context: DecisionContext, provider_name: str) -> str:
+        payload = (
+            f"{provider_name}|{context.stage}|{context.user_message}|{context.role}|"
+            f"{context.intent_hint}|{len(context.evidence)}"
+        )
+        return hashlib.sha256(payload.encode()).hexdigest()
+
+    async def decide(
+        self, context: DecisionContext, *, budget_exceeded: bool = False
+    ) -> RouteResult:
+        notes: list[str] = []
+        if self.settings.llm_mode.lower() == "simulated":
+            reply = await self._simulated.decide(context)
+            return RouteResult(reply=reply, provider_name="simulated", notes=["mode=simulated"])
+        if budget_exceeded:
+            notes.append("budget_exceeded: real providers disabled for this month")
+            reply = await self._simulated.decide(context)
+            reply.usage.simulated = True
+            return RouteResult(
+                reply=reply, provider_name="budget-guard", degraded=True, notes=notes
+            )
+
+        chain: list[str] = []
+        for provider in self._providers:
+            provider_key = getattr(provider, "model", provider.name)
+            breaker = self._breakers.setdefault(provider_key, CircuitBreaker())
+            if breaker.is_open:
+                notes.append(f"circuit_open:{provider_key}")
+                chain.append(f"{provider_key}:circuit_open")
+                continue
+            key = self._cache_key(context, provider.name)
+            cached = await self.cache.get(key)
+            if cached is not None:
+                cached.usage.cached = True
+                notes.append("cache_hit")
+                return RouteResult(
+                    reply=cached, provider_name=provider.name, notes=notes, fallback_chain=chain
+                )
+            try:
+                reply = await provider.decide(context)
+                breaker.record_success()
+                await self.cache.set(key, reply, self.settings.llm_cache_ttl_seconds)
+                return RouteResult(
+                    reply=reply, provider_name=provider.name, notes=notes, fallback_chain=chain
+                )
+            except ProviderError as exc:
+                breaker.record_failure()
+                notes.append(f"provider_failed:{provider_key}:{str(exc)[:120]}")
+                chain.append(f"{provider_key}:failed")
+                continue
+        notes.append("all_providers_failed: falling back to simulated provider")
+        reply = await self._simulated.decide(context)
+        reply.usage.simulated = True
+        return RouteResult(
+            reply=reply, provider_name="simulated", degraded=True, notes=notes, fallback_chain=chain
+        )
+
+    def circuit_snapshot(self) -> dict[str, Any]:
+        return {
+            key: {"open": breaker.is_open, "failures": breaker.failures}
+            for key, breaker in self._breakers.items()
+        }

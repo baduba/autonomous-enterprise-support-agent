@@ -1,0 +1,68 @@
+groups:
+  - name: aesa-slo
+    rules:
+      - alert: AesaHighErrorRate
+        expr: |
+          sum(rate(aesa_http_requests_total{status=~"5.."}[5m]))
+            / clamp_min(sum(rate(aesa_http_requests_total[5m])), 0.001) > 0.05
+        for: 5m
+        labels:
+          severity: high
+        annotations:
+          summary: "AESA API 5xx rate above 5%"
+          description: "5xx ratio is {{ $value | humanizePercentage }} over the last 5 minutes."
+
+      - alert: AesaLatencyP95High
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le, route) (rate(aesa_http_request_duration_seconds_bucket[5m]))
+          ) > 2
+        for: 10m
+        labels:
+          severity: medium
+        annotations:
+          summary: "AESA API p95 latency above 2s on {{ $labels.route }}"
+
+      - alert: AesaEscalationRateHigh
+        expr: |
+          sum(rate(aesa_agent_runs_total{status="escalated"}[30m]))
+            / clamp_min(sum(rate(aesa_agent_runs_total[30m])), 0.001) > 0.35
+        for: 15m
+        labels:
+          severity: medium
+        annotations:
+          summary: "Escalation rate above 35%"
+          description: "Autonomous resolution is degrading; check tool failures and policy blocks."
+
+      - alert: AesaPolicyBlockSpike
+        expr: sum(rate(aesa_policy_decisions_total{decision="deny"}[10m])) > 0.5
+        for: 10m
+        labels:
+          severity: high
+        annotations:
+          summary: "Unusual volume of policy denials"
+          description: "Possible prompt-injection campaign or a broken client integration."
+
+      - alert: AesaLlmCircuitOpen
+        expr: max(aesa_llm_circuit_open) > 0
+        for: 2m
+        labels:
+          severity: high
+        annotations:
+          summary: "LLM provider circuit breaker is open"
+          description: "The agent is degraded to the simulated/fallback provider."
+
+      - alert: AesaPendingApprovalsStuck
+        expr: aesa_pending_approvals > 5
+        for: 30m
+        labels:
+          severity: medium
+        annotations:
+          summary: "More than 5 approvals pending for 30 minutes"
+
+      - alert: AesaBudgetBurn
+        expr: sum(increase(aesa_llm_cost_usd_total[1h])) > 1
+        labels:
+          severity: high
+        annotations:
+          summary: "LLM spend above 1 USD/hour"

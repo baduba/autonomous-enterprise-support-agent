@@ -155,13 +155,19 @@ async def unlock_account(ctx: ToolContext, args: dict) -> ToolResult:
         {"reason": payload.reason, "requested_by": ctx.email},
         idempotency_key=_idempotency_key(ctx, "unlock_account", payload.model_dump()),
     )
+    changed = bool(data.get("changed"))
+    summary = (
+        f"account {payload.email} unlocked (was {before['status']}, now {data['status']})"
+        if changed
+        else f"account {payload.email} was already {data['status']}; no change required"
+    )
     return ToolResult(
         ok=True,
         data=data,
-        mutated=bool(data.get("changed")),
+        mutated=changed,
         before={"status": before["status"]},
         after={"status": data["status"]},
-        summary=f"account {payload.email} unlocked (was {before['status']}, now {data['status']})",
+        summary=summary,
         evidence=[
             {
                 "kind": "action",

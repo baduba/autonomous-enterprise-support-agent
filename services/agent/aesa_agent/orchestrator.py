@@ -1100,13 +1100,8 @@ class AgentOrchestrator:
                 chat = await session.get(ChatSession, run.session_id)
                 if chat is not None and chat.scenario is None and run.scenario:
                     chat.scenario = run.scenario
-                if chat is not None and outcome in {
-                    RunStatus.completed.value,
-                    RunStatus.escalated.value,
-                    RunStatus.blocked.value,
-                }:
-                    chat.status = "closed"
-                    chat.closed_at = datetime.now(UTC)
+                # The *run* ends here; the conversation stays open so the user can ask a
+                # follow-up question. Sessions are closed explicitly by the user.
                 await session.commit()
                 return (
                     {

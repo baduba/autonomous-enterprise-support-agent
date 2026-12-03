@@ -201,13 +201,29 @@ export default function AgentPage() {
     if (!draft.trim() || busy) return;
     setBusy(true);
     setError(null);
+    const text = draft.trim();
     try {
-      const id = await ensureSession();
-      const accepted = await api.sendMessage(id, draft.trim(), fault || undefined);
-      setDraft("");
-      setRunId(accepted.run_id);
-      setDetail(await api.run(accepted.run_id));
-      await loadSession(id);
+      let id = await ensureSession();
+      try {
+        const accepted = await api.sendMessage(id, text, fault || undefined);
+        setDraft("");
+        setRunId(accepted.run_id);
+        setDetail(await api.run(accepted.run_id));
+        await loadSession(id);
+      } catch (cause) {
+        // A closed conversation cannot accept messages: open a new one and retry once.
+        const closed = cause instanceof Error && /session.*closed|session_closed/i.test(cause.message);
+        if (!closed) throw cause;
+        const created = await api.createSession(text.slice(0, 60));
+        setSessions((current) => [created, ...current]);
+        setSessionId(created.id);
+        id = created.id;
+        const accepted = await api.sendMessage(id, text, fault || undefined);
+        setDraft("");
+        setRunId(accepted.run_id);
+        setDetail(await api.run(accepted.run_id));
+        await loadSession(id);
+      }
       await loadSessions();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -300,7 +316,13 @@ export default function AgentPage() {
                 "flex items-center gap-1 text-[10px]",
                 streamState === "open" ? "text-success" : "text-muted-foreground",
               )}
-              title={streamState === "open" ? t("agent.sseConnected") : t("agent.reconnecting")}
+              title={
+                streamState === "open"
+                  ? t("agent.sseConnected")
+                  : detail && TERMINAL.has(detail.run.status)
+                    ? "run finished"
+                    : t("agent.reconnecting")
+              }
             >
               <span
                 className={cn(

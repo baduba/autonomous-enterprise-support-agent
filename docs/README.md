@@ -4,6 +4,8 @@
 |---|---|
 | [architecture.md](architecture.md) | Como os serviços se encaixam, o workflow de 12 estados, a máquina de estados da aprovação, modelo de escala e limitações |
 | [observabilidade.md](observabilidade.md) | Os quatro dashboards, por que worker e sandbox têm endpoint próprio e como achar o gargalo |
+| [fase-4.md](fase-4.md) | **Fase 4**: auditoria do deploy público no Cloud Run, governança de IA, Business Impact e rastreabilidade |
+| [architecture-options.md](architecture-options.md) | Arquiteturas A/B/C/D comparadas (PoC, Cloud Run com serviços externos, K8s, Sliplane) |
 | [fase-3-status.md](fase-3-status.md) | **Matriz de rastreabilidade final da fase 3**: requisito → implementação → arquivo → teste → evidência → limitação, com 5 classificações |
 | [resilience-drill.md](resilience-drill.md) | 8 cenários de falha executados com containers reais, o que cada um provou e o que não provou |
 | [harness.md](harness.md) | Como a avaliação funciona: datasets, modos, métricas exatas, relatório, armadilhas |

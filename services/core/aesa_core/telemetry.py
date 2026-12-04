@@ -46,6 +46,15 @@ ACTIVE_RUNS = Gauge("aesa_active_runs", "Workflows currently executing")
 PENDING_APPROVALS = Gauge("aesa_pending_approvals", "Approvals awaiting a human decision")
 CONCURRENT_SESSIONS = Gauge("aesa_concurrent_sessions", "Distinct sessions with an active run")
 QUEUE_DEPTH = Gauge("aesa_queue_depth", "Pending work items in the run queue")
+DLQ_DEPTH = Gauge("aesa_dlq_depth", "Runs dead-lettered after repeated failures")
+LLM_CACHE_HITS = Counter("aesa_llm_cache_hits_total", "Classification served from cache")
+RECOVERED_RUNS = Counter("aesa_runs_recovered_total", "Runs requeued after being abandoned")
+QUEUE_WAIT = Histogram(
+    "aesa_queue_wait_seconds",
+    "Time between run creation and the worker starting it",
+    buckets=(0.1, 0.5, 1, 2, 5, 10, 30, 60, 120),
+)
+LIMIT_BLOCKS = Counter("aesa_limit_blocks_total", "Requests blocked by a hard limit", ["scope"])
 CIRCUIT_STATE = Gauge(
     "aesa_llm_circuit_open", "Circuit breaker state per provider (1 = open)", ["provider"]
 )

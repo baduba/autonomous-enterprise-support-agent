@@ -62,6 +62,19 @@ class Settings(BaseSettings):
     llm_allowed_models: str = "openai/gpt-4o-mini,anthropic/claude-3-5-haiku-latest"
     llm_cache_ttl_seconds: int = 900
     llm_max_output_tokens: int = 800
+    # Tarifa usada na reserva de orçamento quando o provider configurado não
+    # publica preço (mantida separada das tarifas do console CLI).
+    llm_input_usd_per_million: float = 3.0
+    llm_output_usd_per_million: float = 15.0
+    # Concorrência por modelo: protege o provider (e o orçamento) de rajadas.
+    llm_max_concurrency: int = 4
+    llm_concurrency_ttl_seconds: int = 120
+    # Reserva de orçamento antes da inferência (fração do teto de saída + entrada).
+    budget_reservation_enabled: bool = True
+    # Backpressure: acima disso, novas mensagens são recusadas com 503.
+    max_queue_depth: int = 200
+    # DLQ: após N tentativas o run sai da fila ativa e fica para inspeção.
+    run_max_attempts: int = 3
     llm_timeout_seconds: float = 45.0
 
     budget_user_usd_month: float = 5.0
@@ -90,6 +103,8 @@ class Settings(BaseSettings):
     stale_run_seconds: int = 900
     stale_run_sweep_seconds: int = 60
     rate_limit_requests: int = 120
+    # Balde separado para endpoints que disparam inferência (custo real por chamada).
+    rate_limit_llm_requests: int = 40
     rate_limit_window_seconds: int = 60
     max_agent_iterations: int = 8
     max_investigation_steps: int = 3

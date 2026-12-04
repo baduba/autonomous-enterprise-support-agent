@@ -12,7 +12,7 @@ from aesa_core.db import Database
 from aesa_core.events import build_event_bus
 from aesa_core.models import WorkflowRun
 from aesa_core.search import build_search_index
-from aesa_core.telemetry import WORKER_ACTIVE
+from aesa_core.telemetry import RECOVERED_RUNS, WORKER_ACTIVE
 from sqlalchemy import select, text, update
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -85,6 +85,7 @@ async def recover_stale_runs(settings, db: Database) -> int:
         recovered = [row[0] for row in result.all()]
         await session.commit()
     if recovered:
+        RECOVERED_RUNS.inc(len(recovered))
         logger.warning("requeued %d abandoned run(s): %s", len(recovered), ", ".join(recovered[:5]))
     return len(recovered)
 

@@ -14,6 +14,14 @@ from typing import Any
 from aesa_core.audit import AuditLog
 from aesa_core.config import Settings
 from aesa_core.db import Database
+from aesa_core.distributed import (
+    ConcurrencyGate,
+    DeadLetterQueue,
+    LimitExceeded,
+    MemoryBudgetLedger,
+    MemoryConcurrencyGate,
+    estimate_reservation_usd,
+)
 from aesa_core.events import EventBus
 from aesa_core.finops import budget_snapshot, compute_cost
 from aesa_core.models import (
@@ -37,6 +45,7 @@ from aesa_core.telemetry import (
     AGENT_RUNS,
     BUDGET_SOFT_ALERT,
     CONCURRENT_SESSIONS,
+    LLM_CACHE_HITS,
     LLM_COST,
     LLM_REQUESTS,
     LLM_TOKENS,
@@ -54,6 +63,7 @@ from .decision_cache import DecisionCache
 from .policy.engine import PolicyEngine
 from .policy.injection import detect_injection
 from .policy.registry import TOOL_SPECS, tools_for_role
+from .prompts import build_prompt_text
 from .providers.base import DecisionContext, LLMReply, Usage
 from .providers.router import LLMRouter, RouteResult
 from .rag.retriever import retrieve
@@ -180,6 +190,11 @@ class AgentOrchestrator:
         self._seq: dict[str, int] = {}
         self._started: dict[str, float] = {}
         self._optimize_prompts = settings.prompt_optimizations
+        # Orçamento e concorrência ficam atrás de interfaces: em produção são
+        # Redis (compartilhados entre réplicas), em teste são memória.
+        self.budget: Any = MemoryBudgetLedger()
+        self.gate: ConcurrencyGate = MemoryConcurrencyGate()
+        self.dlq = DeadLetterQueue(max_attempts=settings.run_max_attempts)
         self.cache = DecisionCache(
             ttl_seconds=self.settings.decision_cache_ttl_seconds,
             max_entries=self.settings.decision_cache_max_entries,
@@ -286,6 +301,7 @@ class AgentOrchestrator:
                 LLM_REQUESTS.labels(
                     provider="cache", model="cache/exact", simulated="true", cached="true"
                 ).inc()
+                LLM_CACHE_HITS.inc()
                 await self._record_usage(session, state, cached_reply, context.stage)
                 return RouteResult(
                     reply=cached_reply,
@@ -293,8 +309,77 @@ class AgentOrchestrator:
                     degraded=False,
                     notes=["cache hit: classification reused for this tenant"],
                 )
-            route = await self.router.decide(context, budget_exceeded=budget_exceeded)
+            reserved_usd = 0.0
+            gate_token = None
+            tenant_id = str(state.get("tenant_id"))
+            user_id = str(state.get("user_id"))
+            if self.settings.budget_reservation_enabled and not budget_exceeded:
+                # Reserving before the call is what stops two workflows from both
+                # spending the last cent of the budget: the check and the increment
+                # happen in the same critical section of the ledger.
+                reserved_usd = estimate_reservation_usd(
+                    prompt_chars=len(build_prompt_text(context)),
+                    max_output_tokens=self.settings.llm_max_output_tokens,
+                    input_per_million=(
+                        self.settings.llm_cli_input_usd_per_million
+                        or self.settings.llm_input_usd_per_million
+                    ),
+                    output_per_million=(
+                        self.settings.llm_cli_output_usd_per_million
+                        or self.settings.llm_output_usd_per_million
+                    ),
+                )
+                reserved_total = await self.budget.reserve(
+                    tenant_id=tenant_id, user_id=user_id, amount_usd=reserved_usd
+                )
+                _held, spent = await self.budget.usage(tenant_id=tenant_id, user_id=user_id)
+                if reserved_total + spent > self.settings.budget_user_usd_month:
+                    await self.budget.commit(
+                        tenant_id=tenant_id, user_id=user_id, reserved=reserved_usd, actual=0.0
+                    )
+                    reserved_usd = 0.0
+                    budget_exceeded = True
+            if not budget_exceeded:
+                gate_token = await self.gate.acquire(
+                    f"model:{self.settings.llm_mode}",
+                    limit=self.settings.llm_max_concurrency,
+                    ttl_seconds=self.settings.llm_concurrency_ttl_seconds,
+                )
+                if gate_token is None:
+                    if reserved_usd:
+                        await self.budget.commit(
+                            tenant_id=tenant_id,
+                            user_id=user_id,
+                            reserved=reserved_usd,
+                            actual=0.0,
+                        )
+                    raise LimitExceeded("llm_concurrency", "per-model concurrency limit reached")
+            try:
+                route = await self.router.decide(context, budget_exceeded=budget_exceeded)
+            except Exception:
+                # A failed call may still have cost money (a 500 after the provider
+                # billed). We release the reservation but never charge blindly.
+                if reserved_usd:
+                    await self.budget.commit(
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        reserved=reserved_usd,
+                        actual=0.0,
+                    )
+                    reserved_usd = 0.0
+                raise
+            finally:
+                if gate_token is not None:
+                    await self.gate.release(f"model:{self.settings.llm_mode}", gate_token)
             reply = route.reply
+            if reserved_usd:
+                # Reconcile: release the reservation and charge what was measured.
+                await self.budget.commit(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    reserved=reserved_usd,
+                    actual=reply.usage.cost_usd,
+                )
             active.set_attributes(
                 {
                     "aesa.model": reply.usage.model,
@@ -1691,6 +1776,12 @@ class AgentOrchestrator:
             return
 
     async def _fail_run(self, session: Any, run: WorkflowRun, user: Actor, reason: str) -> None:
+        attempts = int((run.state or {}).get("recoveries", 0)) + 1
+        run.state = {**(run.state or {}), "recoveries": attempts}
+        if await self.dlq.push(
+            run_id=run.id, tenant_id=run.tenant_id, reason=reason, attempts=attempts
+        ):
+            reason = f"{reason} (dead-lettered after {attempts} attempts)"
         # Read the identifiers once: a partially failed workflow may have left the
         # session with expired instances, and a sync attribute read would raise.
         run_id = run.id

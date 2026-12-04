@@ -16,6 +16,7 @@ from aesa_core.events import InMemoryEventBus, build_event_bus
 from aesa_core.search import build_search_index
 from aesa_core.telemetry import (
     DB_POOL_IN_USE,
+    DLQ_DEPTH,
     HTTP_LATENCY,
     QUEUE_DEPTH,
     instrument_fastapi,
@@ -224,6 +225,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     )
                 ).scalar_one()
             QUEUE_DEPTH.set(int(queued))
+        with contextlib.suppress(Exception):
+            DLQ_DEPTH.set(await request.app.state.orchestrator.dlq.size())
         return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/api/v1/config")

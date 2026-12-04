@@ -14,7 +14,7 @@ from aesa_core.schemas import (
 )
 from aesa_core.security import Principal, has_permission
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..deps import get_db, get_principal
@@ -192,6 +192,26 @@ async def post_message(
     await session.commit()
 
     orchestrator = request.app.state.orchestrator
+    if settings.run_dispatch == "queue":
+        # Backpressure: the queue is the buffer, and an unbounded buffer is just a
+        # slower outage. Refuse new work early with a retry hint.
+        queued = (
+            await session.execute(
+                text("SELECT count(*) FROM workflow_runs WHERE status = 'queued'")
+            )
+        ).scalar_one()
+        if int(queued) >= settings.max_queue_depth:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "error": {
+                        "code": "queue_saturated",
+                        "message": "run queue is at capacity, retry shortly",
+                        "details": {"queued": int(queued), "limit": settings.max_queue_depth},
+                    }
+                },
+                headers={"Retry-After": "5"},
+            )
     if settings.run_dispatch == "queue" and request.app.state.redis is not None:
         # Wake-up signal only: the durable queue is `workflow_runs.status='queued'`.
         # The list is bounded so it can never grow without limit (it did: 1075

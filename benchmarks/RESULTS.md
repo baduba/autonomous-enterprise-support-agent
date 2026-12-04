@@ -52,7 +52,7 @@ k6 run -e BASE_URL=http://localhost:8080/api/v1 -e STAGE=10 -e DURATION=2m \
    tenant rolled back the caller's session, expiring ORM objects and failing
    13.8% of runs with `MissingGreenlet`. A third defect (schema drift) appeared
    immediately before it. All three are described in
-   [docs/BUGS.md](../docs/BUGS.md) and covered by regression tests.
+   [docs/bugs.md](../docs/bugs.md) and covered by regression tests.
 4. **Queue mode after the fixes** — 0 run failures, 0 HTTP errors, 94.1%
    completed, and the remaining 5.9% correctly paused for human approval.
 
@@ -71,7 +71,7 @@ measured result**. This workstation is shared with other workloads, so the
 authorised ceiling for real load was 10 VUs. Publishing a number for 4,000 would
 be fabrication; instead:
 
-- [docs/SCALABILITY.md](../docs/SCALABILITY.md) derives the *shape* of the curve
+- [docs/scalability.md](../docs/scalability.md) derives the *shape* of the curve
   from the measured per-run cost and states what must change before that target
   is reachable.
 - The near-term limits are structural and already identified:

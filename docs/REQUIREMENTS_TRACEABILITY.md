@@ -25,7 +25,7 @@ Audited: 2026-12-03 · baseline commit `ec44324` · 78 tests · evaluation datas
 | Not a chatbot over static data | **IV** | Every mutation re-reads target state: `services/agent/aesa_agent/verification.py` |
 | Isolated project, no impact on other environments | **IV** | Own compose project (`name: aesa`), no external calls outside the sandbox |
 | Synthetic data only | **IV** | `services/sandbox/aesa_sandbox/seed.py` |
-| Incremental delivery with regression tests | **IV** | 6 commits, suite green after each (`docs/BUGS.md` records the timeline) |
+| Incremental delivery with regression tests | **IV** | 6 commits, suite green after each (`docs/bugs.md` records the timeline) |
 | English in code/technical docs, bilingual UI | **IV** | `apps/web/src/lib/i18n.tsx` |
 
 ## 2. Stack

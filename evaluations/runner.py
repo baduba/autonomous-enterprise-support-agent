@@ -232,7 +232,8 @@ async def run_case(
         "intent_matches": (
             True
             if case["category"] == "authorization"
-            else state.get("intent") == case["expected_intent"]
+            else state.get("intent")
+            in {case["expected_intent"], *case.get("acceptable_intents", [])}
         ),
         "tool_matches": (
             True

@@ -486,6 +486,45 @@ async def verify_action_result(ctx: ToolContext, args: dict) -> ToolResult:
     )
 
 
+# One Pydantic model per tool: used to validate arguments before execution and to
+# publish the real schema to the model, so it does not have to guess field names.
+TOOL_ARG_MODELS: dict[str, type[BaseModel]] = {
+    "get_user_identity": EmailArg,
+    "get_account_status": AccountArg,
+    "unlock_account": UnlockArgs,
+    "get_service_status": ServiceArg,
+    "query_application_logs": LogsArgs,
+    "query_infrastructure_metrics": MetricsArgs,
+    "search_knowledge_base": SearchArgs,
+    "get_disk_usage": DiskArgs,
+    "cleanup_sandbox_disk": CleanupArgs,
+    "restart_sandbox_service": RestartArgs,
+    "create_incident": IncidentCreateArgs,
+    "update_incident": IncidentUpdateArgs,
+    "resolve_incident": IncidentResolveArgs,
+    "escalate_incident": IncidentEscalateArgs,
+    "request_human_approval": ApprovalArgs,
+    "verify_action_result": VerifyArgs,
+}
+
+
+def tool_schemas(names: list[str]) -> dict[str, dict[str, Any]]:
+    """JSON schemas for the tools a caller may use (fed to the model)."""
+    schemas: dict[str, dict[str, Any]] = {}
+    for name in names:
+        model = TOOL_ARG_MODELS.get(name)
+        if model is None:
+            continue
+        schema = model.model_json_schema()
+        schemas[name] = {
+            "description": TOOL_SPECS[name].description,
+            "risk": TOOL_SPECS[name].risk.value,
+            "parameters": schema.get("properties", {}),
+            "required": schema.get("required", []),
+        }
+    return schemas
+
+
 Handler = Callable[[ToolContext, dict], Any]
 
 HANDLERS: dict[str, Handler] = {

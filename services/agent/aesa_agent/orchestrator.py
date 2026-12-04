@@ -58,7 +58,7 @@ from .rag.retriever import retrieve
 from .sanitize import extract_email, sanitize_args, truncate
 from .tools.client import SandboxClient
 from .tools.models import ToolContext, ToolResult
-from .tools.registry import ToolExecutor
+from .tools.registry import TOOL_ARG_MODELS, ToolExecutor, tool_schemas
 from .verification import VerificationResult, verify_action
 from .workflow.graph import build_graph
 from .workflow.state import AgentState
@@ -80,6 +80,18 @@ INTENT_QUERY_HINT = {
 }
 
 MAX_TOOL_RETRIES = 1
+
+
+def _validate_args(tool_name: str, args: dict[str, Any]) -> str | None:
+    """Return a human-readable validation error, or None when the args are valid."""
+    model = TOOL_ARG_MODELS.get(tool_name)
+    if model is None:
+        return None
+    try:
+        model.model_validate(args or {})
+    except Exception as exc:  # noqa: BLE001 - pydantic ValidationError
+        return str(exc).splitlines()[0]
+    return None
 
 
 class WorkflowAbort(RuntimeError):
@@ -413,12 +425,14 @@ class AgentOrchestrator:
                     session_id=run.session_id,
                 )
                 force_failure = current.get("fault_mode") == "provider"
+                allowed = tools_for_role(user.role)
                 context = DecisionContext(
                     stage="classify",
                     user_message=current["user_message"],
                     role=user.role,
                     locale=user.locale,
-                    allowed_tools=tools_for_role(user.role),
+                    allowed_tools=allowed,
+                    tool_schemas=tool_schemas(allowed),
                     history=current.get("history", []),
                 )
                 route = await self._decide(
@@ -567,6 +581,7 @@ class AgentOrchestrator:
                         evidence=current.get("evidence", []),
                         observations=observations,
                         allowed_tools=read_tools,
+                        tool_schemas=tool_schemas(read_tools),
                         history=current.get("history", []),
                     )
                     route = await self._decide(current, context, session)
@@ -643,6 +658,8 @@ class AgentOrchestrator:
 
         async def select_action(state: AgentState):
             async def impl(current: AgentState):
+                role_tools = tools_for_role(user.role)
+                schemas = tool_schemas(role_tools)
                 context = DecisionContext(
                     stage="plan",
                     user_message=current["user_message"],
@@ -652,8 +669,12 @@ class AgentOrchestrator:
                     severity_hint=current.get("severity"),
                     evidence=current.get("evidence", []),
                     observations=current.get("observations", []),
-                    allowed_tools=tools_for_role(user.role),
+                    allowed_tools=role_tools,
+                    tool_schemas=schemas,
                     history=current.get("history", []),
+                    locale_notes=[
+                        "Fill action_args from tool_schemas; every required field is mandatory."
+                    ],
                 )
                 route = await self._decide(current, context, session)
                 decision = route.reply.decision
@@ -662,9 +683,64 @@ class AgentOrchestrator:
                     tool_name = None
                 if tool_name and tool_name not in TOOL_SPECS:
                     tool_name = None
-                if tool_name and tool_name not in tools_for_role(user.role):
+                if tool_name and tool_name not in role_tools:
                     tool_name = None
+
+                # Argument repair: if the model omitted or mistyped a field, show it
+                # the validation error and let it fix the call once. The write still
+                # goes through the policy engine afterwards.
+                repaired = False
+                if tool_name:
+                    validation_error = _validate_args(tool_name, decision.action_args)
+                    if validation_error:
+                        repair_context = DecisionContext(
+                            stage="plan",
+                            user_message=current["user_message"],
+                            role=user.role,
+                            locale=user.locale,
+                            intent_hint=current.get("intent"),
+                            severity_hint=current.get("severity"),
+                            evidence=current.get("evidence", []),
+                            observations=[
+                                *current.get("observations", []),
+                                {
+                                    "tool": "argument_validation",
+                                    "ok": False,
+                                    "summary": (
+                                        f"invalid arguments for {tool_name}: {validation_error}"
+                                    ),
+                                },
+                            ],
+                            allowed_tools=role_tools,
+                            tool_schemas=schemas,
+                            history=current.get("history", []),
+                            policy_notes=[
+                                "Your previous action_args were rejected. Fix them using "
+                                "tool_schemas and answer again with the same tool."
+                            ],
+                        )
+                        repair_route = await self._decide(current, repair_context, session)
+                        repaired_decision = repair_route.reply.decision
+                        if repaired_decision.action_tool == tool_name and not _validate_args(
+                            tool_name, repaired_decision.action_args
+                        ):
+                            decision = repaired_decision
+                            route = repair_route
+                            repaired = True
+                        else:
+                            current_notes_error = (
+                                f"argument repair failed for {tool_name}: {validation_error}"
+                            )
+                            tool_name = None
+                            repaired = True
+                            decision.rationale = (
+                                f"{decision.rationale} ({current_notes_error})"
+                            ).strip()
+
                 attempts = int(current.get("attempts", 0))
+                notes = [*current.get("notes", []), *route.notes]
+                if repaired:
+                    notes.append("argument validation required a repair round")
                 return (
                     {
                         "action_tool": tool_name,
@@ -673,7 +749,7 @@ class AgentOrchestrator:
                         "resolution": decision.resolution_message or current.get("resolution", ""),
                         "degraded": route.degraded,
                         "provider_chain": route.fallback_chain,
-                        "notes": [*current.get("notes", []), *route.notes],
+                        "notes": notes,
                     },
                     f"action selected: {tool_name or 'none'} (attempt {attempts + 1})",
                     {

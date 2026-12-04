@@ -42,6 +42,11 @@ class DecisionContext:
     evidence: list[dict[str, Any]] = field(default_factory=list)
     observations: list[dict[str, Any]] = field(default_factory=list)
     allowed_tools: list[str] = field(default_factory=list)
+    # name -> {description, risk, parameters, required}; lets a real model fill
+    # arguments instead of inventing field names.
+    tool_schemas: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Extra instructions for this specific call (e.g. "your args were rejected").
+    locale_notes: list[str] = field(default_factory=list)
     policy_notes: list[str] = field(default_factory=list)
     history: list[dict[str, str]] = field(default_factory=list)
     locale: str = "pt-BR"

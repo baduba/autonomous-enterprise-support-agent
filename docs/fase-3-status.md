@@ -28,7 +28,7 @@ classificações exigidas:
 | 1.6 | Reservas abandonadas | TTL + `sweep_expired()` cobrando como **desconhecido** | `distributed.py` | `test_abandoned_reservation_is_swept_by_another_replica` | órfã de 0,6 vira `unknown_usd=0,6` e libera o teto | ✅ | varredura roda no batch do worker; sem worker, espera o TTL |
 | 1.7 | Concorrência distribuída | `ConcurrencyGate` com slot + TTL | `distributed.py` | `test_concurrency_gate_caps_parallel_execution` | máx. 3 simultâneos com limite 3 | ✅ | — |
 | 1.8 | Backpressure e limite de fila | 503 + `Retry-After` acima de `AESA_MAX_QUEUE_DEPTH` | `routes/sessions.py`, `QueueGuard` | `test_queue_guard_admits_up_to_the_limit_under_race`, `…across_replicas` | 12 tentativas, 3 admitidas | 🟡 | `QueueGuard` ainda não está no caminho de enfileiramento |
-| 1.9 | DLQ persistente | estrutura no Redis com `remove()` | `distributed.py::DeadLetterQueue` | `test_dead_letter_queue_persists_across_replicas` | escrita por uma réplica, lida e removida por outra | 🟡 | falta endpoint de reprocessamento com auditoria |
+| 1.9 | DLQ persistente + reprocessamento | estrutura no Redis + `/admin/dlq` e `/admin/dlq/{id}/reprocess` | `distributed.py::DeadLetterQueue`, `routes/admin.py` | `test_dead_letter_queue_persists_across_replicas`, `test_dlq_item_can_be_reprocessed_by_an_admin` | item sai da DLQ, run volta para a fila, auditoria `admin.dlq.reprocess` gravada | ✅ | reprocessar é seguro porque a execução é idempotente por (run, tool, args) |
 | 1.10 | Heartbeat de worker | task de background renovando o lease | `aesa_worker/main.py::_keep_lease_alive` | `test_lease_fences_the_previous_owner_across_replicas` | renovação mantém posse; perda interrompe | ✅ | — |
 | 1.11 | Lease com fencing token | contador monotônico + `assert_lease` antes da mutação | `distributed.py::LeaseManager`, `orchestrator.assert_lease` | `test_expired_lease_can_be_taken_and_old_owner_is_no_longer_current` | dono antigo recebe `is_current=False` | ✅ | — |
 | 1.12 | Idempotência das ferramentas | chave `sha256(run, tool, args)` | `tools/registry.py`, sandbox | `tests/recovery/test_crash_after_mutation.py` | `restart_count` delta 1 matando o worker entre mutação e confirmação | ✅ | — |
@@ -96,7 +96,7 @@ classificações exigidas:
 | 5.2 | Consumo de IA e orçamento por usuário | `/admin/governance` | ✅ | — |
 | 5.3 | Circuit breakers e estado dos serviços | `/health`, `/admin/governance/state`, `/metrics` | 🟡 | disperso em endpoints distintos |
 | 5.4 | Aprovações, incidentes, histórico, traces | rotas existentes + `/demo` | ✅ | — |
-| 5.5 | Controles administrativos auditados | bloqueio, limites, kill switch | 🟡 | reprocessar DLQ e desabilitar modelo não existem |
+| 5.5 | Controles administrativos auditados | bloqueio, limites, kill switch, reprocessar DLQ | 🟡 | desabilitar um **modelo** ainda não tem endpoint |
 | 5.6 | Página "Centro de Operações" no front | — | ⬜ | pendente |
 
 ## 6. Failure Lab
@@ -156,7 +156,7 @@ classificações exigidas:
 
 ## 11. Resumo numérico
 
-- **172 testes** passando, **10 ignorados** (integração real só roda com variáveis de ambiente).
+- **174 testes** passando, **10 ignorados** (integração real só roda com variáveis de ambiente).
 - **10 testes de integração contra Redis e Postgres reais**, executados nesta máquina.
 - **6 testes** dedicados a tetos por workflow (chamadas, tokens, duração, desligado por zero).
 - **8 cenários de resiliência** executados com containers reais; 1 com oráculo externo forte.

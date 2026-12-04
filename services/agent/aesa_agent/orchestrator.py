@@ -394,14 +394,24 @@ class AgentOrchestrator:
                             "budget.blocked",
                             {"stage": context.stage, "reason": "reservation refused"},
                         )
-                if not budget_exceeded and self.settings.llm_tpm_model:
+                if not budget_exceeded and (
+                    self.settings.llm_tpm_model or self.settings.llm_tpm_global
+                ):
                     provider_key = self.settings.llm_mode or "unknown"
                     window = time.strftime("%Y%m%d%H%M", time.gmtime())
                     tpm_key = TokenWindow.key(tenant_id, provider_key, effective_model, window)
+                    global_key = TokenWindow.key("global", provider_key, effective_model, window)
                     tpm_reserved = self._estimate_tokens(context)
                     allowed = await self.tokens.reserve(
                         tpm_key, tokens=tpm_reserved, limit=self.settings.llm_tpm_model
                     )
+                    if allowed and self.settings.llm_tpm_global:
+                        allowed = await self.tokens.reserve(
+                            global_key, tokens=tpm_reserved, limit=self.settings.llm_tpm_global
+                        )
+                        if not allowed:
+                            # Devolve a reserva por tenant: o teto estourado foi o global.
+                            await self.tokens.reconcile(tpm_key, delta=-tpm_reserved)
                     if not allowed:
                         LIMIT_BLOCKS.labels(scope="tpm").inc()
                         if reservation is not None:
@@ -437,6 +447,10 @@ class AgentOrchestrator:
                 # *desconhecida* (conservador, nunca devolve orçamento sem evidência).
                 if reservation is not None:
                     await self.budget.settle(reservation, actual_usd=None)
+                if tpm_key:
+                    # Tokens: a chamada falhou, então o estimado não foi consumido.
+                    # Sem devolver, um timeout deixaria o balde cheio por 1 minuto.
+                    await self.tokens.reconcile(tpm_key, delta=-tpm_reserved)
                 raise
             finally:
                 if gate_token is not None:
@@ -1938,14 +1952,25 @@ class AgentOrchestrator:
             return set()
         try:
             return await self.governance.disabled_models(tenant_id)
-        except Exception:  # noqa: BLE001 - governança nunca derruba uma inferência
+        except Exception as exc:  # noqa: BLE001
+            # Fail-closed: se não dá para saber quais modelos estão proibidos,
+            # liberar tudo é a escolha errada. Falhar é auditável; liberar não.
+            if self.settings.governance_fail_closed:
+                LIMIT_BLOCKS.labels(scope="governance_unavailable").inc()
+                raise LimitExceeded(
+                    "governance_unavailable",
+                    f"governança indisponível: {type(exc).__name__}",
+                ) from exc
             return set()
 
-    @staticmethod
-    def _estimate_tokens(context: Any) -> int:
-        """Estimativa conservadora da chamada inteira (prompt + teto de saída)."""
+    def _estimate_tokens(self, context: Any) -> int:
+        """Estimativa da chamada inteira: entrada por caracteres + teto de saída.
+
+        4 caracteres por token é a regra prática para inglês/português; a saída usa
+        o teto configurado porque é isso que o provedor pode cobrar.
+        """
         prompt_chars = len(build_prompt_text(context))
-        return math.ceil(prompt_chars / 4) + 800
+        return math.ceil(prompt_chars / 4) + self.settings.llm_max_output_tokens
 
     async def _check_governance(self, tenant_id: str, user_id: str) -> bool:
         """Bloqueio de usuário e kill switch do tenant.
@@ -1956,35 +1981,56 @@ class AgentOrchestrator:
         """
         if self.governance is None:
             return False
-        override = await self.governance.get(tenant_id, user_id)
-        if override.get("blocked"):
+        try:
+            override = await self.governance.get(tenant_id, user_id)
+            blocked = bool(override.get("blocked"))
+            inference_off = not await self.governance.inference_enabled(tenant_id)
+        except Exception as exc:  # noqa: BLE001
+            # Fail-closed: sem saber os limites, liberar é a escolha errada.
+            if self.settings.governance_fail_closed:
+                LIMIT_BLOCKS.labels(scope="governance_unavailable").inc()
+                raise LimitExceeded(
+                    "governance_unavailable",
+                    f"governança indisponível ao ler limites: {type(exc).__name__}",
+                ) from exc
+            return False
+        if blocked:
             LIMIT_BLOCKS.labels(scope="user_blocked").inc()
             raise LimitExceeded("user_blocked", "user blocked by an administrator")
-        if not await self.governance.inference_enabled(tenant_id):
+        if inference_off:
             LIMIT_BLOCKS.labels(scope="inference_disabled").inc()
             return True
         return False
 
     async def _enforce_workflow_limits(self, state: AgentState) -> None:
-        """Tetos por workflow: tokens, chamadas ao LLM e duração.
+        """Tetos por workflow: chamadas, tokens e duração.
 
-        São verificados **antes** de cada chamada, então um laço que não converge
-        para por orçamento, não por sorte.
+        Os valores vêm do override administrativo do usuário quando existir; caso
+        contrário, do ambiente. Sem isso, configurar "máx. 3 chamadas" na
+        interface não teria efeito nenhum.
         """
         counters = self._counters.get(str(state.get("run_id")), {})
+        override: dict[str, Any] = {}
+        if self.governance is not None:
+            with contextlib.suppress(Exception):
+                override = await self.governance.get(
+                    str(state.get("tenant_id")), str(state.get("user_id"))
+                )
+        max_calls = int(override.get("max_calls") or self.settings.workflow_max_llm_calls or 0)
+        max_tokens = int(override.get("max_tokens") or self.settings.workflow_max_tokens or 0)
+
         calls = int(counters.get("calls", 0))
-        if self.settings.workflow_max_llm_calls and calls >= self.settings.workflow_max_llm_calls:
+        if max_calls and calls >= max_calls:
             LIMIT_BLOCKS.labels(scope="workflow_calls").inc()
-            limit = self.settings.workflow_max_llm_calls
             raise LimitExceeded(
-                "workflow_calls", f"workflow reached {calls} LLM calls (max {limit})"
+                "workflow_calls", f"workflow reached {calls} LLM calls (max {max_calls})"
             )
         tokens = int(counters.get("tokens", 0))
-        if self.settings.workflow_max_tokens and tokens >= self.settings.workflow_max_tokens:
+        if max_tokens and tokens >= max_tokens:
             LIMIT_BLOCKS.labels(scope="workflow_tokens").inc()
             raise LimitExceeded(
                 "workflow_tokens",
-                f"workflow consumed {tokens} tokens (limit {self.settings.workflow_max_tokens})",
+                f"workflow consumed {tokens} tokens (max {max_tokens})",
             )
         started = float(counters.get("started") or 0.0)
         if started and self.settings.workflow_max_seconds:

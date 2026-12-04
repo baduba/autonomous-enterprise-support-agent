@@ -9,6 +9,7 @@ Redis resolve tudo.
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 _USER_KEY = "aesa:governance:user:{tenant}:{user}"
@@ -25,25 +26,50 @@ class GovernanceStore:
 
     async def get(self, tenant_id: str, user_id: str) -> dict[str, Any]:
         if self._store is None:
-            return dict(self._memory.get(f"{tenant_id}:{user_id}", {}))
+            payload = self._memory.get(f"{tenant_id}:{user_id}", {})
+            expires_at = payload.get("expires_at")
+            if expires_at and float(expires_at) <= time.time():
+                self._memory.pop(f"{tenant_id}:{user_id}", None)
+                return {}
+            return dict(payload)
         raw = await self._store.get(_USER_KEY.format(tenant=tenant_id, user=user_id))
         if not raw:
             return {}
         try:
-            return json.loads(raw)
+            payload = json.loads(raw)
         except json.JSONDecodeError:
             return {}
+        expires_at = payload.get("expires_at")
+        if expires_at and float(expires_at) <= time.time():
+            # Expirado: descarta para não continuar aplicando um limite antigo.
+            await self._store.delete(_USER_KEY.format(tenant=tenant_id, user=user_id))
+            return {}
+        return payload
 
-    async def update(self, tenant_id: str, user_id: str, changes: dict[str, Any]) -> dict:
+    async def update(
+        self,
+        tenant_id: str,
+        user_id: str,
+        changes: dict[str, Any],
+        *,
+        ttl_seconds: int = 0,
+    ) -> dict:
+        """Grava override. `ttl_seconds > 0` faz a configuração **expirar**.
+
+        Sem expiração, um bloqueio temporário ("vou bloquear até acabar a demo")
+        vira permanente porque ninguém lembra de reverter.
+        """
         key = f"{tenant_id}:{user_id}"
         merged = {**await self.get(tenant_id, user_id), **changes}
+        if ttl_seconds > 0:
+            merged["expires_at"] = time.time() + ttl_seconds
         if self._store is None:
             self._memory[key] = merged
             return merged
         await self._store.set(
             _USER_KEY.format(tenant=tenant_id, user=user_id),
             json.dumps(merged),
-            ex=60 * 60 * 24 * 40,
+            ex=max(ttl_seconds, 60) if ttl_seconds else 60 * 60 * 24 * 40,
         )
         return merged
 

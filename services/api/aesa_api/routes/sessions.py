@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 
 from aesa_core.models import ChatSession, Message, RunStep, WorkflowRun
 from aesa_core.schemas import (
@@ -180,6 +181,7 @@ async def post_message(
         session_id=chat.id,
         user_id=principal.user_id,
         status="queued",
+        queued_at=datetime.now(UTC),
         current_node="queued",
         scenario=body.scenario or chat.scenario,
         trace_id=uuid.uuid4().hex,

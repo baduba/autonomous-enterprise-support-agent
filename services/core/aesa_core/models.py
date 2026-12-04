@@ -101,6 +101,9 @@ class WorkflowRun(Base):
     trace_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+    # Momento em que o run entrou na fila. Sem isso, "espera na fila" não existe:
+    # started_at marca o início do processamento, não o enfileiramento.
+    queued_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
 
@@ -139,6 +142,9 @@ class ToolCall(Base):
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     blocked_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+    # Momento em que o run entrou na fila. Sem isso, "espera na fila" não existe:
+    # started_at marca o início do processamento, não o enfileiramento.
+    queued_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
 

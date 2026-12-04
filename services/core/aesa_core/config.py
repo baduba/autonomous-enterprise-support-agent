@@ -106,6 +106,13 @@ class Settings(BaseSettings):
     # TPM/RPM por modelo e provedor (0 = desativado).
     llm_rpm_model: int = 0
     llm_tpm_model: int = 0
+    # Teto global de TPM somando todos os tenants: um tenant sozinho pode respeitar
+    # o próprio limite e ainda assim estourar a cota do provedor.
+    llm_tpm_global: int = 0
+    # Se a leitura de governança falhar, negar é mais seguro que liberar.
+    governance_fail_closed: bool = True
+    # TTL padrão de override administrativo (0 = sem expiração).
+    governance_override_ttl_seconds: int = 0
     # Fraction of the budget that raises a soft alert before the hard stop.
     budget_soft_ratio: float = 0.8
     # Hard ceiling of tokens a single session may consume.

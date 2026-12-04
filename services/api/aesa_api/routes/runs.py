@@ -5,16 +5,25 @@ import contextlib
 import json
 from collections.abc import AsyncIterator
 
-from aesa_core.models import Approval, RunStep, ToolCall, WorkflowRun
+from aesa_core.models import Approval, LLMUsage, RunStep, ToolCall, WorkflowRun
 from aesa_core.schemas import ApprovalOut, RunOut, StepOut, ToolCallOut
 from aesa_core.security import Principal, has_permission
 from aesa_core.telemetry import SSE_CONNECTIONS
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..deps import get_db, get_principal
+
+# Mapa nó do grafo -> estágio de LLM, para a UI mostrar tokens/custo por nó.
+NODE_STAGE = {
+    "classify_intent": "classify",
+    "assess_severity": "classify",
+    "investigate": "investigate",
+    "select_action": "plan",
+    "resolve_or_escalate": "compose",
+}
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
@@ -76,11 +85,41 @@ async def get_run(
         .scalars()
         .all()
     )
+    usage_rows = (
+        await session.execute(
+            select(
+                LLMUsage.stage,
+                func.count(LLMUsage.id),
+                func.coalesce(func.sum(LLMUsage.prompt_tokens), 0),
+                func.coalesce(func.sum(LLMUsage.completion_tokens), 0),
+                func.coalesce(func.sum(LLMUsage.cost_usd), 0.0),
+                func.min(LLMUsage.model),
+            )
+            .where(LLMUsage.run_id == run.id)
+            .group_by(LLMUsage.stage)
+        )
+    ).all()
+    usage_by_stage = {
+        str(stage): {
+            "calls": int(count),
+            "prompt_tokens": int(prompt),
+            "completion_tokens": int(completion),
+            "tokens": int(prompt) + int(completion),
+            # `simulated` diz se aquele estágio usou provider simulado: a UI precisa
+            # rotular isso em vez de apresentar como inferência real.
+            "cost_usd": float(cost),
+            "model": model,
+        }
+        for stage, count, prompt, completion, cost, model in usage_rows
+    }
     return {
         "run": RunOut.model_validate(run),
         "steps": [StepOut.model_validate(step) for step in steps],
         "tool_calls": [ToolCallOut.model_validate(call) for call in calls],
         "approvals": [ApprovalOut.model_validate(a) for a in approvals],
+        # Usado pela visualização nó a nó: tokens/custo por estágio do run.
+        "usage_by_stage": usage_by_stage,
+        "stage_of_node": dict(NODE_STAGE),
     }
 
 

@@ -118,12 +118,16 @@ async def recover_stale_runs(settings, db: Database, dispatcher: Any = None) -> 
     async with db.session() as session:
         result = await session.execute(
             text(
-                "UPDATE workflow_runs SET status = 'queued' "
+                # queued_at é reescrito: a espera recomeça quando o run volta à fila.
+                "UPDATE workflow_runs SET status = 'queued', queued_at = :now "
                 "WHERE status = 'running' "
                 "AND started_at < :cutoff "
                 "RETURNING id"
             ),
-            {"cutoff": datetime.now(UTC) - timedelta(seconds=threshold)},
+            {
+                "cutoff": datetime.now(UTC) - timedelta(seconds=threshold),
+                "now": datetime.now(UTC),
+            },
         )
         recovered = [row[0] for row in result.all()]
         await session.commit()
@@ -133,6 +137,10 @@ async def recover_stale_runs(settings, db: Database, dispatcher: Any = None) -> 
                 await dispatcher.leases.force_release(run_id)
     if recovered:
         RECOVERED_RUNS.inc(len(recovered))
+        # Contador compartilhado: o /ops da API precisa ver o que o worker recuperou,
+        # e o processo do worker não é raspado pela API.
+        with contextlib.suppress(Exception):
+            await _bump_shared_counter("aesa:stats:recovered_runs", len(recovered))
         logger.warning("requeued %d abandoned run(s): %s", len(recovered), ", ".join(recovered[:5]))
     return len(recovered)
 
@@ -152,6 +160,19 @@ async def _observe_queue_wait(settings, db: Database, run_id: str, started: floa
                 QUEUE_WAIT.observe(min(waited, 300))
     except Exception:  # noqa: BLE001 - métrica nunca derruba o worker
         return
+
+
+async def _bump_shared_counter(key: str, amount: int) -> None:
+    settings = get_settings()
+    if not settings.redis_url:
+        return
+    import redis.asyncio as aioredis
+
+    client = aioredis.from_url(settings.redis_url, decode_responses=True)
+    try:
+        await client.incrby(key, amount)
+    finally:
+        await client.aclose()
 
 
 async def _connect_redis(settings) -> Any:

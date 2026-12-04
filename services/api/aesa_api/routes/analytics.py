@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from aesa_core.config import Settings
 from aesa_core.finops import budget_snapshot, financial_impact
@@ -16,6 +18,7 @@ from aesa_core.models import (
 )
 from aesa_core.schemas import DashboardSummary, FinOpsSummary, UsageBucket
 from aesa_core.security import Principal
+from aesa_core.timeutil import ensure_utc
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -436,4 +439,165 @@ async def observability_overview(
             "otel_endpoint": request.app.state.settings.otel_endpoint,
             "env": request.app.state.settings.env,
         },
+    }
+
+
+@router.get("/ops/runtime")
+async def ops_runtime(
+    request: Request,
+    principal: Principal = Depends(require_permission("metrics:read")),
+    session: AsyncSession = Depends(get_db),
+):
+    """Estado operacional com a fonte de cada número declarada.
+
+    Regra: se o dado não existe, o campo vem `null` com o motivo em `unavailable`.
+    Nada aqui é estimado sem rótulo.
+    """
+    settings = request.app.state.settings
+    orchestrator = request.app.state.orchestrator
+    redis = getattr(request.app.state, "redis", None)
+    unavailable: dict[str, str] = {}
+
+    counts = {}
+    for status_value in ("queued", "running", "awaiting_approval", "completed", "failed"):
+        counts[status_value] = int(
+            (
+                await session.execute(
+                    select(func.count())
+                    .select_from(WorkflowRun)
+                    .where(
+                        WorkflowRun.tenant_id == principal.tenant_id,
+                        WorkflowRun.status == status_value,
+                    )
+                )
+            ).scalar_one()
+        )
+
+    # Espera na fila: só existe para runs que passaram a ter `queued_at`.
+    waits: list[float] = []
+    rows = (
+        await session.execute(
+            select(WorkflowRun.queued_at, WorkflowRun.started_at)
+            .where(
+                WorkflowRun.tenant_id == principal.tenant_id,
+                WorkflowRun.queued_at.is_not(None),
+                WorkflowRun.started_at.is_not(None),
+            )
+            .order_by(WorkflowRun.started_at.desc())
+            .limit(200)
+        )
+    ).all()
+    for queued_at, started_at in rows:
+        if queued_at is None or started_at is None:
+            continue
+        delta = (ensure_utc(started_at) - ensure_utc(queued_at)).total_seconds()
+        if delta >= 0:
+            waits.append(delta)
+    waits.sort()
+
+    def percentile(values: list[float], ratio: float) -> float | None:
+        if not values:
+            return None
+        index = min(len(values) - 1, max(0, round(ratio * (len(values) - 1))))
+        return round(values[index], 3)
+
+    queue_wait = {
+        "samples": len(waits),
+        "p50_seconds": percentile(waits, 0.5),
+        "p95_seconds": percentile(waits, 0.95),
+    }
+    if not waits:
+        unavailable["queue_wait"] = (
+            "sem runs com queued_at e started_at neste tenant; a coluna passou a ser "
+            "preenchida após esta versão"
+        )
+
+    # Workers: leases ativos no Redis são a única visão que a API tem de outros
+    # processos. Sem Redis, não há como saber — e o campo fica nulo.
+    workers: dict[str, Any] = {
+        "concurrency_per_process": settings.worker_concurrency,
+        "instances": None,
+        "active_runs": None,
+        "capacity": None,
+        "utilization": None,
+    }
+    if redis is None:
+        unavailable["workers"] = "sem Redis: leases de worker não são visíveis entre processos"
+    else:
+        try:
+            owners: set[str] = set()
+            async for key in redis.scan_iter(match="aesa:lease:*", count=200):
+                value = await redis.get(key)
+                if value:
+                    owners.add(value.split(":", 1)[0])
+        except Exception:  # noqa: BLE001 - métrica nunca derruba o painel
+            owners = set()
+            unavailable["workers"] = "falha ao ler leases no Redis"
+        else:
+            active = len(owners)
+            capacity = active * settings.worker_concurrency
+            workers.update(
+                {
+                    "instances": active,
+                    "active_runs": active,
+                    "capacity": capacity,
+                    "utilization": round(active / capacity, 3) if capacity else None,
+                }
+            )
+
+    dlq_items = []
+    with contextlib.suppress(Exception):
+        dlq_items = [
+            item
+            for item in await orchestrator.dlq.items()
+            if item.get("tenant_id") == principal.tenant_id
+        ]
+    if redis is None:
+        unavailable["dlq"] = "DLQ em memória do processo: não é compartilhada entre réplicas"
+
+    recovered = None
+    if redis is not None:
+        with contextlib.suppress(Exception):
+            recovered = int(await redis.get("aesa:stats:recovered_runs") or 0)
+    if recovered is None:
+        unavailable["recovered_runs"] = "contador vive no worker e é publicado no Redis"
+
+    database_ok = await request.app.state.db.ping()
+    redis_ok = False
+    if redis is not None:
+        with contextlib.suppress(Exception):
+            redis_ok = bool(await redis.ping())
+
+    return {
+        "queue": {
+            "queued": counts["queued"],
+            "running": counts["running"],
+            "awaiting_approval": counts["awaiting_approval"],
+            "wait": queue_wait,
+            "max_depth": settings.max_queue_depth,
+        },
+        "runs_by_status": counts,
+        "workers": workers,
+        "dlq": {"depth": len(dlq_items), "items": dlq_items[:20]},
+        "circuits": orchestrator.router.circuit_snapshot(),
+        "recovered_runs_total": recovered,
+        "components": {
+            "api": "up",
+            "database": "up" if database_ok else "degraded",
+            "redis": ("up" if redis_ok else "degraded") if redis is not None else "disabled",
+            "worker": (
+                "unknown"
+                if workers["instances"] is None
+                else ("up" if workers["instances"] > 0 or counts["queued"] == 0 else "idle")
+            ),
+        },
+        "sources": {
+            "queue": "SELECT count(*) FROM workflow_runs por status (este tenant)",
+            "queue_wait": "started_at - queued_at das últimas 200 execuções",
+            "workers": "chaves aesa:lease:* no Redis (dono do lease)",
+            "dlq": "aesa:dlq no Redis, filtrada por tenant",
+            "circuits": "estado em memória do router desta réplica",
+            "recovered_runs_total": "aesa:stats:recovered_runs (incrementado pelo worker)",
+        },
+        "unavailable": unavailable,
     }

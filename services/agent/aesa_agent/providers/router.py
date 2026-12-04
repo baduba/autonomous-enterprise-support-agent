@@ -125,6 +125,12 @@ class LLMRouter:
             ]
         return []
 
+    def model_for(self, context: DecisionContext) -> str:
+        """Modelo efetivamente usado nesta etapa (não o modo do provider)."""
+        if getattr(self.settings, "llm_mode", "") == "simulated":
+            return "simulated/deterministic"
+        return self._model_for_stage(context)
+
     def _model_for_stage(self, context: DecisionContext) -> str:
         models = self.settings.allowed_models or ["simulated/deterministic"]
         if context.stage == "classify":

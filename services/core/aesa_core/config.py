@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import os
+import socket
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -79,6 +81,26 @@ class Settings(BaseSettings):
 
     budget_user_usd_month: float = 5.0
     budget_tenant_usd_month: float = 50.0
+    # Tetos diários (0 = desativado): o mensal sozinho permite um único dia
+    # consumir o mês inteiro antes de qualquer alerta.
+    budget_user_usd_day: float = 1.0
+    budget_tenant_usd_day: float = 10.0
+    # Validade da reserva: se o worker morrer, o valor volta após esse prazo.
+    budget_reservation_ttl_seconds: int = 600
+    # Alertas de consumo (percentual do orçamento mensal do usuário).
+    budget_alert_thresholds: tuple[int, ...] = (50, 80, 90, 100)
+    # Lease/fencing dos workers: heartbeat e teto de vida da posse do run.
+    lease_ttl_seconds: int = 120
+    # Identidade do worker nas leases; default estável por host evita colisão.
+    worker_id: str = Field(default_factory=lambda: f"worker-{socket.gethostname()}-{os.getpid()}")
+    lease_heartbeat_seconds: int = 20
+    # Tetos por workflow (0 = desativado).
+    workflow_max_llm_calls: int = 12
+    workflow_max_tokens: int = 40_000
+    workflow_max_seconds: float = 180.0
+    # TPM/RPM por modelo e provedor (0 = desativado).
+    llm_rpm_model: int = 0
+    llm_tpm_model: int = 0
     # Fraction of the budget that raises a soft alert before the hard stop.
     budget_soft_ratio: float = 0.8
     # Hard ceiling of tokens a single session may consume.

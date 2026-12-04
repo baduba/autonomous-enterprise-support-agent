@@ -15,11 +15,17 @@ from aesa_core.audit import AuditLog
 from aesa_core.config import Settings
 from aesa_core.db import Database
 from aesa_core.distributed import (
+    BudgetLedger,
+    BudgetLimits,
     ConcurrencyGate,
     DeadLetterQueue,
+    LeaseManager,
     LimitExceeded,
     MemoryBudgetLedger,
     MemoryConcurrencyGate,
+    QueueGuard,
+    RedisBudgetLedger,
+    RedisConcurrencyGate,
     estimate_reservation_usd,
 )
 from aesa_core.events import EventBus
@@ -43,11 +49,15 @@ from aesa_core.telemetry import (
     ACTIVE_RUNS,
     AGENT_LATENCY,
     AGENT_RUNS,
+    BUDGET_ALERT,
+    BUDGET_RESERVATIONS,
     BUDGET_SOFT_ALERT,
     CONCURRENT_SESSIONS,
+    LIMIT_BLOCKS,
     LLM_CACHE_HITS,
     LLM_COST,
     LLM_REQUESTS,
+    LLM_RETRIES,
     LLM_TOKENS,
     PENDING_APPROVALS,
     POLICY_DECISIONS,
@@ -192,9 +202,13 @@ class AgentOrchestrator:
         self._optimize_prompts = settings.prompt_optimizations
         # Orçamento e concorrência ficam atrás de interfaces: em produção são
         # Redis (compartilhados entre réplicas), em teste são memória.
-        self.budget: Any = MemoryBudgetLedger()
+        self.budget: BudgetLedger = MemoryBudgetLedger()
         self.gate: ConcurrencyGate = MemoryConcurrencyGate()
         self.dlq = DeadLetterQueue(max_attempts=settings.run_max_attempts)
+        self.leases = LeaseManager(ttl_seconds=settings.lease_ttl_seconds)
+        self.queue_guard = QueueGuard(limit=settings.max_queue_depth)
+        self.redis: Any = None
+        self._leases: dict[str, Any] = {}
         self.cache = DecisionCache(
             ttl_seconds=self.settings.decision_cache_ttl_seconds,
             max_entries=self.settings.decision_cache_max_entries,
@@ -280,7 +294,7 @@ class AgentOrchestrator:
             cache_dimensions = {
                 "role": context.role,
                 "locale": context.locale,
-                "model": self.settings.llm_mode,
+                "model": self.router.model_for(context),
                 "prompt": PROMPT_VERSION,
             }
             cached_decision = (
@@ -317,77 +331,82 @@ class AgentOrchestrator:
                     degraded=False,
                     notes=["cache hit: classification reused for this tenant"],
                 )
-            reserved_usd = 0.0
-            gate_token = None
             tenant_id = str(state.get("tenant_id"))
             user_id = str(state.get("user_id"))
-            if self.settings.budget_reservation_enabled and not budget_exceeded:
-                # Reserving before the call is what stops two workflows from both
-                # spending the last cent of the budget: the check and the increment
-                # happen in the same critical section of the ledger.
-                reserved_usd = estimate_reservation_usd(
-                    prompt_chars=len(build_prompt_text(context)),
-                    max_output_tokens=self.settings.llm_max_output_tokens,
-                    input_per_million=(
-                        self.settings.llm_cli_input_usd_per_million
-                        or self.settings.llm_input_usd_per_million
-                    ),
-                    output_per_million=(
-                        self.settings.llm_cli_output_usd_per_million
-                        or self.settings.llm_output_usd_per_million
-                    ),
-                )
-                reserved_total = await self.budget.reserve(
-                    tenant_id=tenant_id, user_id=user_id, amount_usd=reserved_usd
-                )
-                _held, spent = await self.budget.usage(tenant_id=tenant_id, user_id=user_id)
-                if reserved_total + spent > self.settings.budget_user_usd_month:
-                    await self.budget.commit(
-                        tenant_id=tenant_id, user_id=user_id, reserved=reserved_usd, actual=0.0
-                    )
-                    reserved_usd = 0.0
-                    budget_exceeded = True
+            reservation = None
+            gate_token = None
+            gate_key = ""
+
             if not budget_exceeded:
-                gate_token = await self.gate.acquire(
-                    f"model:{self.settings.llm_mode}",
-                    limit=self.settings.llm_max_concurrency,
-                    ttl_seconds=self.settings.llm_concurrency_ttl_seconds,
-                )
-                if gate_token is None:
-                    if reserved_usd:
-                        await self.budget.commit(
-                            tenant_id=tenant_id,
-                            user_id=user_id,
-                            reserved=reserved_usd,
-                            actual=0.0,
+                await self._enforce_workflow_limits(state)
+                if self.settings.budget_reservation_enabled:
+                    amount = estimate_reservation_usd(
+                        prompt_chars=len(build_prompt_text(context)),
+                        max_output_tokens=self.settings.llm_max_output_tokens,
+                        input_per_million=(
+                            self.settings.llm_cli_input_usd_per_million
+                            or self.settings.llm_input_usd_per_million
+                        ),
+                        output_per_million=(
+                            self.settings.llm_cli_output_usd_per_million
+                            or self.settings.llm_output_usd_per_million
+                        ),
+                    )
+                    # Uma única operação atômica: checar os quatro tetos (usuário e
+                    # tenant, dia e mês) e reservar. Duas réplicas não conseguem
+                    # passar ambas quando só resta uma vaga no orçamento.
+                    reservation = await self.budget.reserve(
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        amount_usd=amount,
+                        limits=self._budget_limits(),
+                        ttl_seconds=self.settings.budget_reservation_ttl_seconds,
+                    )
+                    if reservation is None:
+                        budget_exceeded = True
+                        LIMIT_BLOCKS.labels(scope="budget").inc()
+                        await self._emit(
+                            str(state.get("run_id")),
+                            "budget.blocked",
+                            {"stage": context.stage, "reason": "reservation refused"},
                         )
-                    raise LimitExceeded("llm_concurrency", "per-model concurrency limit reached")
+                if not budget_exceeded:
+                    # Chave por modelo/provider **efetivos**, não pelo modo: "cli"
+                    # pode servir modelos diferentes e o limite é por modelo.
+                    gate_key = f"model:{self.router.model_for(context)}"
+                    gate_token = await self.gate.acquire(
+                        gate_key,
+                        limit=self.settings.llm_max_concurrency,
+                        ttl_seconds=self.settings.llm_concurrency_ttl_seconds,
+                    )
+                    if gate_token is None:
+                        if reservation is not None:
+                            await self.budget.settle(reservation, actual_usd=0.0)
+                        LIMIT_BLOCKS.labels(scope="llm_concurrency").inc()
+                        raise LimitExceeded(
+                            "llm_concurrency",
+                            f"concurrency limit reached for {gate_key}",
+                            retry_after=2,
+                        )
             try:
                 route = await self.router.decide(context, budget_exceeded=budget_exceeded)
             except Exception:
-                # A failed call may still have cost money (a 500 after the provider
-                # billed). We release the reservation but never charge blindly.
-                if reserved_usd:
-                    await self.budget.commit(
-                        tenant_id=tenant_id,
-                        user_id=user_id,
-                        reserved=reserved_usd,
-                        actual=0.0,
-                    )
-                    reserved_usd = 0.0
+                # Custo externo não confirmado: a reserva é liquidada como
+                # *desconhecida* (conservador, nunca devolve orçamento sem evidência).
+                if reservation is not None:
+                    await self.budget.settle(reservation, actual_usd=None)
                 raise
             finally:
                 if gate_token is not None:
-                    await self.gate.release(f"model:{self.settings.llm_mode}", gate_token)
+                    await self.gate.release(gate_key, gate_token)
             reply = route.reply
-            if reserved_usd:
-                # Reconcile: release the reservation and charge what was measured.
-                await self.budget.commit(
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    reserved=reserved_usd,
-                    actual=reply.usage.cost_usd,
-                )
+            if reservation is not None:
+                measured = reply.usage.cost_usd if not reply.usage.simulated else 0.0
+                await self.budget.settle(reservation, actual_usd=measured)
+                await self._check_budget_alerts(str(state.get("run_id")), tenant_id, user_id)
+            attempts = int((route.reply.raw or {}).get("attempts") or 1)
+            if attempts > 1:
+                LLM_RETRIES.labels(provider=route.provider_name).inc(attempts - 1)
             active.set_attributes(
                 {
                     "aesa.model": reply.usage.model,
@@ -1283,6 +1302,9 @@ class AgentOrchestrator:
                 # between the sandbox call and the confirmation write, recovery must
                 # replay exactly this tool and these args, or the idempotency key
                 # changes and the mutation happens twice.
+                # Fencing imediatamente antes da mutação: se outro worker assumiu
+                # o run, este não pode mais tocar no ambiente do cliente.
+                await self.assert_lease(run.id)
                 intent = {"tool": tool_name, "args": args}
                 if run.state is None or run.state.get("execution_intent") != intent:
                     run.state = {**(run.state or {}), "execution_intent": intent}
@@ -1787,9 +1809,110 @@ class AgentOrchestrator:
             self._started.pop(run_id, None)
             await self._refresh_session_gauge()
 
+    # -------------------------------------------------------------- governança
+    def bind_redis(self, client: Any | None) -> None:
+        """Troca os primitivos em memória pelas versões distribuídas.
+
+        Sem Redis (testes, execução local sem infra) tudo continua funcionando
+        com estado por processo — só não há coordenação entre réplicas.
+        """
+        self.redis = client
+        if client is None:
+            return
+        self.budget = RedisBudgetLedger(client)
+        self.gate = RedisConcurrencyGate(client)
+        self.dlq = DeadLetterQueue(client, max_attempts=self.settings.run_max_attempts)
+        self.leases = LeaseManager(client, ttl_seconds=self.settings.lease_ttl_seconds)
+        self.queue_guard = QueueGuard(client, limit=self.settings.max_queue_depth)
+
+    def set_lease(self, run_id: str, lease: Any) -> None:
+        self._leases[run_id] = lease
+
+    def clear_lease(self, run_id: str, lease: Any) -> None:
+        if self._leases.get(run_id) is lease:
+            self._leases.pop(run_id, None)
+
+    async def assert_lease(self, run_id: str) -> None:
+        """Fencing: barra a mutação se outro worker já assumiu o run.
+
+        Um worker que perdeu a posse pode continuar executando por alguns
+        milissegundos; sem esta checagem ele mutaria o ambiente do cliente depois
+        de perder o direito de fazê-lo.
+        """
+        lease = self._leases.get(run_id)
+        if lease is None:
+            return
+        if not await self.leases.is_current(lease):
+            await self._emit(
+                run_id,
+                "lease.lost",
+                {"fence": lease.fence, "owner": lease.owner},
+            )
+            raise LimitExceeded("lease", "lease lost to another worker")
+
+    def _budget_limits(self) -> BudgetLimits:
+        return BudgetLimits(
+            user_day_usd=self.settings.budget_user_usd_day,
+            user_month_usd=self.settings.budget_user_usd_month,
+            tenant_day_usd=self.settings.budget_tenant_usd_day,
+            tenant_month_usd=self.settings.budget_tenant_usd_month,
+        )
+
+    async def _enforce_workflow_limits(self, state: AgentState) -> None:
+        """Tetos por workflow: tokens, chamadas ao LLM e duração.
+
+        São verificados **antes** de cada chamada, então um laço que não converge
+        para por orçamento, não por sorte.
+        """
+        calls = int(state.get("llm_calls", 0))
+        if self.settings.workflow_max_llm_calls and calls >= self.settings.workflow_max_llm_calls:
+            LIMIT_BLOCKS.labels(scope="workflow_calls").inc()
+            limit = self.settings.workflow_max_llm_calls
+            raise LimitExceeded(
+                "workflow_calls", f"workflow reached {calls} LLM calls (max {limit})"
+            )
+        tokens = int(state.get("tokens", 0))
+        if self.settings.workflow_max_tokens and tokens >= self.settings.workflow_max_tokens:
+            LIMIT_BLOCKS.labels(scope="workflow_tokens").inc()
+            raise LimitExceeded(
+                "workflow_tokens",
+                f"workflow consumed {tokens} tokens (limit {self.settings.workflow_max_tokens})",
+            )
+        started = float(state.get("started_epoch") or 0.0)
+        if started and self.settings.workflow_max_seconds:
+            elapsed = time.time() - started
+            if elapsed > self.settings.workflow_max_seconds:
+                LIMIT_BLOCKS.labels(scope="workflow_duration").inc()
+                limit = self.settings.workflow_max_seconds
+                raise LimitExceeded(
+                    "workflow_duration", f"workflow running for {elapsed:.0f}s (max {limit}s)"
+                )
+
+    async def _check_budget_alerts(self, run_id: str, tenant_id: str, user_id: str) -> None:
+        """Alertas em 50/80/90/100% do orçamento do usuário."""
+        if not self.settings.budget_user_usd_month:
+            return
+        usage = await self.budget.usage(tenant_id=tenant_id, user_id=user_id)
+        ratio = (usage.spent_usd + usage.reserved_usd) / self.settings.budget_user_usd_month
+        for threshold in self.settings.budget_alert_thresholds:
+            if ratio >= threshold / 100:
+                BUDGET_ALERT.labels(threshold=str(threshold)).set(ratio)
+        await self._emit(
+            run_id,
+            "budget.usage",
+            {
+                "ratio": round(ratio, 4),
+                "spent_usd": usage.spent_usd,
+                "reserved_usd": usage.reserved_usd,
+                "unknown_usd": usage.unknown_usd,
+            },
+        )
+
     async def refresh_gauges(self) -> None:
         """Recalcula gauges globais (uso: fim de batch do worker e scrape)."""
         await self._refresh_session_gauge()
+        with contextlib.suppress(Exception):  # métrica nunca derruba um run
+            BUDGET_RESERVATIONS.set(await self.budget.pending())
 
     async def _refresh_session_gauge(self) -> None:
         """Sessions with a run currently in flight (cheap, bounded query)."""

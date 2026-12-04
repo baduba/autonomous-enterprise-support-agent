@@ -55,6 +55,9 @@ QUEUE_WAIT = Histogram(
     buckets=(0.1, 0.5, 1, 2, 5, 10, 30, 60, 120),
 )
 LIMIT_BLOCKS = Counter("aesa_limit_blocks_total", "Requests blocked by a hard limit", ["scope"])
+LLM_RETRIES = Counter("aesa_llm_retries_total", "Provider retries", ["provider"])
+BUDGET_ALERT = Gauge("aesa_budget_ratio", "Budget consumed ratio by alert threshold", ["threshold"])
+BUDGET_RESERVATIONS = Gauge("aesa_budget_reservations", "Open budget reservations")
 SSE_CONNECTIONS = Gauge("aesa_sse_connections", "SSE streams currently open")
 PROVIDER_FAILURES = Counter(
     "aesa_provider_failures_total", "Provider failures that triggered fallback", ["provider"]

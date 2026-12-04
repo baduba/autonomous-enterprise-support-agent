@@ -11,14 +11,17 @@ import asyncio
 
 import pytest
 from aesa_core.distributed import (
+    BudgetLimits,
     DeadLetterQueue,
     LeaseManager,
-    LimitExceeded,
     MemoryBudgetLedger,
     MemoryConcurrencyGate,
     MemoryRateLimiter,
+    QueueGuard,
     estimate_reservation_usd,
 )
+
+LIMITS = BudgetLimits(user_day_usd=10.0, user_month_usd=100.0, tenant_day_usd=50.0)
 
 
 async def test_rate_limiter_never_exceeds_the_limit_under_race():
@@ -39,35 +42,85 @@ async def test_rate_limiter_is_isolated_per_key():
 
 
 async def test_budget_reservation_is_atomic_and_blocks_the_overflow():
+    """50 workflows disputando 10 reservas de 0,1 com teto de 1,0.
+
+    Antes a checagem era uma leitura separada da escrita, então as 50 passavam.
+    Agora o "checar e reservar" é uma única seção crítica.
+    """
     ledger = MemoryBudgetLedger()
-    limit = 1.0
-    approved: list[float] = []
+    limits = BudgetLimits(user_day_usd=1.0, user_month_usd=100.0)
 
-    async def attempt() -> None:
-        # Reserva e depois confere: a checagem dentro da mesma seção crítica é o
-        # que impede 50 workflows de passarem com orçamento para 10.
-        reserved = await ledger.reserve(tenant_id="tenant-acme", user_id="user-1", amount_usd=0.1)
-        if reserved > limit:
-            await ledger.commit(tenant_id="tenant-acme", user_id="user-1", reserved=0.1, actual=0.0)
-            raise LimitExceeded("budget", "would exceed monthly cap")
-        approved.append(reserved)
+    async def attempt():
+        return await ledger.reserve(
+            tenant_id="tenant-acme", user_id="user-1", amount_usd=0.1, limits=limits
+        )
 
-    results = await asyncio.gather(*(attempt() for _ in range(50)), return_exceptions=True)
-    failures = [item for item in results if isinstance(item, LimitExceeded)]
+    results = await asyncio.gather(*(attempt() for _ in range(50)))
+    approved = [item for item in results if item is not None]
     assert len(approved) == 10, f"esperado 10 aprovações, obtidas {len(approved)}"
-    assert len(failures) == 40
-    reserved, spent = await ledger.usage(tenant_id="tenant-acme", user_id="user-1")
-    assert reserved == pytest.approx(1.0, abs=1e-9)
-    assert spent == 0.0
+    usage = await ledger.usage(tenant_id="tenant-acme", user_id="user-1")
+    assert usage.reserved_usd == pytest.approx(1.0, abs=1e-9)
+    assert usage.spent_usd == 0.0
+    assert await ledger.pending() == 10
 
 
-async def test_reconciliation_releases_the_difference_between_reserved_and_actual():
+async def test_monthly_limit_still_blocks_when_the_daily_one_has_room():
     ledger = MemoryBudgetLedger()
-    await ledger.reserve(tenant_id="t", user_id="u", amount_usd=0.05)
-    await ledger.commit(tenant_id="t", user_id="u", reserved=0.05, actual=0.012)
-    reserved, spent = await ledger.usage(tenant_id="t", user_id="u")
-    assert reserved == pytest.approx(0.0)
-    assert spent == pytest.approx(0.012)
+    limits = BudgetLimits(user_day_usd=100.0, user_month_usd=0.25)
+    first = await ledger.reserve(tenant_id="t", user_id="u", amount_usd=0.2, limits=limits)
+    blocked = await ledger.reserve(tenant_id="t", user_id="u", amount_usd=0.2, limits=limits)
+    assert first is not None and blocked is None
+
+
+async def test_tenant_limit_is_shared_between_users_of_the_same_tenant():
+    ledger = MemoryBudgetLedger()
+    limits = BudgetLimits(tenant_day_usd=0.3)
+    a = await ledger.reserve(tenant_id="t", user_id="a", amount_usd=0.2, limits=limits)
+    b = await ledger.reserve(tenant_id="t", user_id="b", amount_usd=0.2, limits=limits)
+    assert a is not None and b is None, "usuário diferente não pode furar o teto do tenant"
+
+
+async def test_settlement_charges_the_measured_cost_and_releases_the_hold():
+    ledger = MemoryBudgetLedger()
+    reservation = await ledger.reserve(tenant_id="t", user_id="u", amount_usd=0.05, limits=LIMITS)
+    await ledger.settle(reservation, actual_usd=0.012)
+    usage = await ledger.usage(tenant_id="t", user_id="u")
+    assert usage.reserved_usd == pytest.approx(0.0)
+    assert usage.spent_usd == pytest.approx(0.012)
+    assert usage.unknown_usd == pytest.approx(0.0)
+
+
+async def test_unknown_cost_is_charged_conservatively():
+    """Custo externo não confirmado: cobra o reservado e marca como desconhecido."""
+    ledger = MemoryBudgetLedger()
+    reservation = await ledger.reserve(tenant_id="t", user_id="u", amount_usd=0.05, limits=LIMITS)
+    await ledger.settle(reservation, actual_usd=None)
+    usage = await ledger.usage(tenant_id="t", user_id="u")
+    assert usage.spent_usd == pytest.approx(0.05)
+    assert usage.unknown_usd == pytest.approx(0.05)
+
+
+async def test_abandoned_reservation_is_swept_and_charged_as_unknown():
+    """Worker morto no meio da inferência: a reserva não pode ficar presa."""
+    ledger = MemoryBudgetLedger()
+    reservation = await ledger.reserve(
+        tenant_id="t", user_id="u", amount_usd=0.4, limits=LIMITS, ttl_seconds=0
+    )
+    assert reservation is not None
+    swept = await ledger.sweep_expired()
+    assert swept == 1
+    usage = await ledger.usage(tenant_id="t", user_id="u")
+    assert usage.reserved_usd == pytest.approx(0.0)
+    assert usage.unknown_usd == pytest.approx(0.4)
+
+
+async def test_double_settle_does_not_double_charge():
+    ledger = MemoryBudgetLedger()
+    reservation = await ledger.reserve(tenant_id="t", user_id="u", amount_usd=0.05, limits=LIMITS)
+    await ledger.settle(reservation, actual_usd=0.01)
+    await ledger.settle(reservation, actual_usd=0.01)
+    usage = await ledger.usage(tenant_id="t", user_id="u")
+    assert usage.spent_usd == pytest.approx(0.01)
 
 
 async def test_concurrency_gate_caps_parallel_execution():
@@ -92,16 +145,39 @@ async def test_concurrency_gate_caps_parallel_execution():
     holder.set()
 
 
-async def test_lease_prevents_two_owners_from_executing_the_same_run():
+async def test_lease_fences_out_the_previous_owner():
     lease = LeaseManager(ttl_seconds=60)
     first = await lease.acquire("run-1", "worker-a")
     second = await lease.acquire("run-1", "worker-b")
-    renewed = await lease.heartbeat("run-1", "worker-a")
-    assert first is True
-    assert second is False, "segundo worker não pode pegar lease vivo de outro"
-    assert renewed is True
-    await lease.release("run-1", "worker-a")
-    assert await lease.acquire("run-1", "worker-b") is True
+    assert first is not None
+    assert second is None, "segundo worker não pode pegar lease vivo de outro"
+    assert first.fence == 1
+    assert await lease.is_current(first) is True
+    assert await lease.heartbeat(first) is True
+    await lease.release(first)
+    third = await lease.acquire("run-1", "worker-b")
+    assert third is not None and third.fence == 2
+
+
+async def test_expired_lease_can_be_taken_and_old_owner_is_no_longer_current():
+    lease = LeaseManager(ttl_seconds=0)
+    old = await lease.acquire("run-1", "worker-a")
+    assert old is not None
+    await asyncio.sleep(0)
+    new = await lease.acquire("run-1", "worker-b")
+    assert new is not None
+    assert await lease.is_current(old) is False, "worker antigo precisa ser barrado pelo fencing"
+    assert await lease.heartbeat(old) is False
+    assert await lease.is_current(new) is True
+
+
+async def test_queue_guard_admits_up_to_the_limit_under_race():
+    guard = QueueGuard(limit=5, ttl_seconds=60)
+    admitted = await asyncio.gather(*(guard.acquire() for _ in range(20)))
+    assert sum(1 for ok in admitted if ok) == 5
+    assert await guard.depth() == 5
+    await guard.release()
+    assert await guard.depth() == 4
 
 
 async def test_dead_letter_queue_only_accepts_exhausted_runs():

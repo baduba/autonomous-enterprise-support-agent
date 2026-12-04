@@ -119,6 +119,7 @@ async def lifespan(app: FastAPI):
         search_index=app.state.search_index,
         router=LLMRouter(settings),
     )
+    app.state.orchestrator.bind_redis(app.state.redis)
     app.state.background_tasks = set()
 
     if settings.demo_mode:

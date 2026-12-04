@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from aesa_agent.orchestrator import AgentOrchestrator
 from aesa_agent.providers.router import LLMRouter
@@ -55,11 +57,33 @@ async def consume_once(settings, db: Database, orchestrator: AgentOrchestrator) 
         async with semaphore:
             WORKER_ACTIVE.inc()
             started = time.perf_counter()
+            lease = None
+            heartbeat = None
             try:
+                # O lease é a segunda barreira: o claim no Postgres já impede dois
+                # workers, mas um worker que travou (GC, I/O, máquina congelada)
+                # pode sobreviver ao próprio claim. Com fencing, ele é barrado na
+                # hora de mutar.
+                leases = getattr(orchestrator, "leases", None)
+                lease = None if leases is None else await leases.acquire(run_id, settings.worker_id)
+                if leases is not None and lease is None:
+                    logger.warning("run %s já possui lease ativo; ignorando", run_id)
+                    return
+                if hasattr(orchestrator, "set_lease"):
+                    orchestrator.set_lease(run_id, lease)
+                heartbeat = asyncio.create_task(
+                    _keep_lease_alive(orchestrator, run_id, lease, settings)
+                )
                 await orchestrator.start_run(run_id)
             except Exception:  # noqa: BLE001 - one bad run must not stop the worker
                 logger.exception("run %s failed inside the worker loop", run_id)
             finally:
+                if heartbeat is not None:
+                    heartbeat.cancel()
+                if lease is not None:
+                    if hasattr(orchestrator, "clear_lease"):
+                        orchestrator.clear_lease(run_id, lease)
+                    await leases.release(lease)
                 WORKER_ACTIVE.dec()
                 await _observe_queue_wait(settings, db, run_id, started)
 
@@ -70,7 +94,20 @@ async def consume_once(settings, db: Database, orchestrator: AgentOrchestrator) 
     return len(run_ids)
 
 
-async def recover_stale_runs(settings, db: Database) -> int:
+async def _keep_lease_alive(orchestrator, run_id: str, lease: Any, settings) -> None:
+    """Renova o lease enquanto o run roda; sem isso um run longo perde a posse."""
+    interval = max(1, settings.lease_heartbeat_seconds)
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            if not await orchestrator.leases.heartbeat(lease):
+                logger.error("lease perdido para o run %s: parando renovação", run_id)
+                return
+        except Exception:  # noqa: BLE001 - redis caiu; tenta de novo no próximo ciclo
+            logger.warning("falha ao renovar lease do run %s", run_id)
+
+
+async def recover_stale_runs(settings, db: Database, dispatcher: Any = None) -> int:
     """Requeue runs abandoned by a worker that died mid-execution.
 
     A run is only "abandoned" when it has been `running` for longer than the
@@ -90,6 +127,10 @@ async def recover_stale_runs(settings, db: Database) -> int:
         )
         recovered = [row[0] for row in result.all()]
         await session.commit()
+    if recovered and dispatcher is not None:
+        for run_id in recovered:
+            with contextlib.suppress(Exception):  # lease órfão expira sozinho
+                await dispatcher.leases.force_release(run_id)
     if recovered:
         RECOVERED_RUNS.inc(len(recovered))
         logger.warning("requeued %d abandoned run(s): %s", len(recovered), ", ".join(recovered[:5]))
@@ -111,6 +152,22 @@ async def _observe_queue_wait(settings, db: Database, run_id: str, started: floa
                 QUEUE_WAIT.observe(min(waited, 300))
     except Exception:  # noqa: BLE001 - métrica nunca derruba o worker
         return
+
+
+async def _connect_redis(settings) -> Any:
+    """Cliente único do worker: leases, DLQ e orçamento precisam sobreviver ao
+    processo, então não podem morar em memória local."""
+    if not settings.redis_url:
+        return None
+    try:
+        import redis.asyncio as aioredis
+
+        client = aioredis.from_url(settings.redis_url, decode_responses=True)
+        await client.ping()
+        return client
+    except Exception as exc:  # noqa: BLE001 - redis é opcional para rodar local
+        logger.warning("sem redis; usando primitivos em memória (%s)", exc)
+        return None
 
 
 async def wait_for_work(settings, db: Database) -> int:
@@ -163,12 +220,14 @@ async def main() -> None:
         search_index=build_search_index(settings.search_backend, settings.embedding_dim),
         router=LLMRouter(settings),
     )
+    redis_client = await _connect_redis(settings)
+    orchestrator.bind_redis(redis_client)
     try:
-        await recover_stale_runs(settings, db)
+        await recover_stale_runs(settings, db, dispatcher=orchestrator)
         last_sweep = time.monotonic()
         while True:
             if time.monotonic() - last_sweep > settings.stale_run_sweep_seconds:
-                await recover_stale_runs(settings, db)
+                await recover_stale_runs(settings, db, dispatcher=orchestrator)
                 last_sweep = time.monotonic()
             processed = await consume_once(settings, db, orchestrator)
             if settings.run_dispatch != "queue":
@@ -178,6 +237,8 @@ async def main() -> None:
                 # timeout so the sweep above always runs.
                 await wait_for_work(settings, db)
     finally:
+        if redis_client is not None:
+            await redis_client.aclose()
         await db.dispose()
 
 

@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     demo_mode: bool = True
     # Failure Lab: injeção de falhas controlada, só no ambiente de demonstração.
     demo_faults_enabled: bool = False
+    # Segredo compartilhado com o BFF do web. Quando definido, /api/v1 exige
+    # o header X-AESA-Gate — impede acesso indireto à API sem passar pelo portão.
+    api_gate_secret: str = ""
     demo_password: str = "demo-only-ChangeMe1"
 
     database_url: str = "sqlite+aiosqlite:///./data/aesa.db"

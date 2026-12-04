@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import hmac
 import logging
 import time
 import uuid
@@ -55,6 +56,45 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 logger = logging.getLogger("aesa.api")
 
 request_id_ctx: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default="-")
+
+
+class ApiGateMiddleware:
+    """Exige o header do BFF quando `AESA_API_GATE_SECRET` está configurado.
+
+    O web fica atrás de um portão de credencial, mas a API é um host separado: sem
+    isto, qualquer pessoa com a URL da API faz login direto e contorna o portão.
+    O segredo só existe no servidor do web; o navegador nunca o vê.
+
+    Caminhos fora de `/api/v1` (health, ready, metrics) continuam abertos — são
+    usados por sonda e por coleta de métricas.
+    """
+
+    def __init__(self, app, secret: str) -> None:
+        self.app = app
+        self.secret = secret.encode()
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not self.secret:
+            await self.app(scope, receive, send)
+            return
+        if not scope.get("path", "").startswith("/api/v1"):
+            await self.app(scope, receive, send)
+            return
+        headers = {key.lower(): value for key, value in scope.get("headers", [])}
+        provided = headers.get(b"x-aesa-gate", b"")
+        if not hmac.compare_digest(provided, self.secret):
+            response = JSONResponse(
+                status_code=401,
+                content={
+                    "error": {
+                        "code": "api_gate_required",
+                        "message": "API access requires the demo gate",
+                    }
+                },
+            )
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
 
 class RequestContextMiddleware:
@@ -192,6 +232,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
         expose_headers=["x-request-id"],
     )
+    app.add_middleware(ApiGateMiddleware, secret=settings.api_gate_secret or "")
     app.add_middleware(RequestContextMiddleware)
     app.add_middleware(RateLimitMiddleware, settings=settings)
 

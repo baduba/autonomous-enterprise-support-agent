@@ -4,12 +4,14 @@
 |---|---|
 | [architecture.md](architecture.md) | Como os serviços se encaixam, o workflow de 12 estados, a máquina de estados da aprovação, modelo de escala e limitações |
 | [observabilidade.md](observabilidade.md) | Os quatro dashboards, por que worker e sandbox têm endpoint próprio e como achar o gargalo |
-| [fase-3-status.md](fase-3-status.md) | Status requisito a requisito da fase 3, com o que está medido, parcial e bloqueado |
+| [fase-3-status.md](fase-3-status.md) | **Matriz de rastreabilidade final da fase 3**: requisito → implementação → arquivo → teste → evidência → limitação, com 5 classificações |
+| [resilience-drill.md](resilience-drill.md) | 8 cenários de falha executados com containers reais, o que cada um provou e o que não provou |
 | [harness.md](harness.md) | Como a avaliação funciona: datasets, modos, métricas exatas, relatório, armadilhas |
 | [auditoria-de-tokens.md](auditoria-de-tokens.md) | Onde os tokens são gastos (medido por etapa), o que já foi reduzido (−20% mensurado) e o plano para 70% |
-| [bugs.md](bugs.md) | 27 bugs encontrados executando o sistema: sintoma → causa → correção → teste |
+| [bugs.md](bugs.md) | 36 bugs encontrados executando o sistema: sintoma → causa → correção → teste |
 | [aprendizados-e-boas-praticas.md](aprendizados-e-boas-praticas.md) | Lições reutilizáveis por tema e checklist para o próximo projeto de agente |
 | [scalability.md](scalability.md) | O que foi medido, o que implica e o que precisa mudar para 4.000 sessões |
+| [capacity-4000.md](capacity-4000.md) | As 6 grandezas de "4.000", cenários de 1–100% de atividade e cada extrapolação rotulada |
 | [security-review.md](security-review.md) | Revisão de evidências OWASP LLM Top 10, integridade de aprovação, itens abertos |
 | [failure-scenarios.md](failure-scenarios.md) | 12 exercícios de falha com o teste que prova cada um |
 | [finops.md](finops.md) | Atribuição (tenant, usuário, run, etapa, ferramenta), limites, economia unitária |
@@ -18,6 +20,7 @@
 | [deployment.md](deployment.md) | Docker Compose, Sliplane e checklist de produção |
 | [threat-model.md](threat-model.md) | Ameaças mapeadas para controles e para os testes que provam |
 | [interview-guide.md](interview-guide.md) | Roteiro de 15 minutos e perguntas/respostas (PT + EN) |
+| [interview/](interview/README.md) | Material de entrevista: tecnologia por tecnologia, perguntas ancoradas no código, demos de 5/15/30 min e resumo executivo em inglês |
 | [REQUIREMENTS_TRACEABILITY.md](REQUIREMENTS_TRACEABILITY.md) | Requisito → status → evidência, com os gaps declarados |
 | [adr/](adr) | Por que as decisões principais foram tomadas |
 | [runbooks/](runbooks) | O que fazer com escalonamento alto, provider fora, banco saturado, reset da demo |

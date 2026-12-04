@@ -1,206 +1,171 @@
-# Fase 3 — status por requisito
+# Fase 3 — matriz de rastreabilidade final
 
-Documento vivo. "Feito" só entra com evidência (teste, execução registrada ou
-documento). A fase **não está concluída**: os critérios originais incluem itens
-bloqueados por autorização ou ainda não implementados, listados no fim.
+Documento de encerramento da Fase 3. Cada linha liga **requisito → implementação →
+arquivo → teste → evidência → resultado → limitação** e recebe uma das cinco
+classificações exigidas:
 
-Atualizado no commit de observabilidade (dashboards executivo/engenharia/FinOps).
+| Classificação | Significado |
+| --- | --- |
+| ✅ **Implementado e validado** | existe código, existe teste que falha sem ele, e há execução registrada |
+| 🟡 **Implementado parcialmente** | parte do requisito existe; o resto está descrito na limitação |
+| 🟠 **Implementado, não validado** | código existe; a validação depende de algo não disponível |
+| ⬜ **Pendente** | não implementado, mas autorizado tecnicamente |
+| 🔒 **Bloqueado por autorização externa** | exige contrato pago, provisionamento ou mudança fora do AESA |
 
-## 1. Revisão crítica dos resultados
+> **A Fase 3 não está concluída.** Os itens 🔒 e ⬜ impedem declarar a arquitetura
+> "pronta para produção". CI verde prova que o que existe funciona; não prova que o
+> que falta existe.
 
-| Afirmação corrigida | Onde | Situação |
-|---|---|---|
-| 4.000 sessões ≠ 4.000 workflows simultâneos | [scalability.md](scalability.md) §3 | corrigido com a fórmula `runs = sessões × (duração/intervalo)` |
-| "20–40 pods de 8 slots" não sustentam 4.000 workflows | [scalability.md](scalability.md) §3 | corrigido: 4.000 workflows simultâneos = **500 slots ≈ 63 processos**; a conta anterior estava errada |
-| Caracteres ≠ tokens | [auditoria-de-tokens.md](auditoria-de-tokens.md) §1.2 | corrigido; conversão só é usada para comparação relativa |
-| Aprovação no simulado não prova qualidade real | [evaluations/RESULTS.md](../evaluations/RESULTS.md), [auditoria-de-tokens.md](auditoria-de-tokens.md) §4.1 | declarado; complementado com A/B pareado em 3 casos reais |
-| Overhead do console era inferência | [auditoria-de-tokens.md](auditoria-de-tokens.md) §1.2 | **medido** com `benchmarks/measure_cli_overhead.py`: variância até ~6×, ajuste linear inválido; a inferência anterior foi removida |
-| Escalabilidade de worker era afirmação | [benchmarks/RESULTS.md](../benchmarks/RESULTS.md), [scalability.md](scalability.md) §4 | **medido**: 1 → 2 réplicas = +27% de conversas e −37% no p95 do run (não linear) |
-| Métricas medidas/estimadas/simuladas/projetadas misturadas | [scalability.md](scalability.md) §0 | taxonomia com rótulo obrigatório por número |
+## 1. Arquitetura distribuída
 
-## 1.1 Arquitetura distribuída
+| # | Requisito | Implementação | Arquivo | Teste | Evidência | Classificação | Limitação |
+|---|---|---|---|---|---|---|---|
+| 1.1 | Rate limiting distribuído (Redis) | ZSET atômico por chave | `services/core/aesa_core/distributed.py` (`RedisRateLimiter`) | `test_distributed_limits.py`, `test_distributed_real_redis.py::test_rate_limit_bucket_is_shared_between_replicas` | 2 instâncias, 20 tentativas, exatamente 6 aceitas | ✅ | — |
+| 1.2 | Limite por usuário | balde `user:<id>` | `services/api/aesa_api/ratelimit.py` | `tests/security/` + k6 | 429 medido (10,3%) acima do limite padrão | ✅ | — |
+| 1.3 | Limite por tenant/modelo/provedor | gate por modelo efetivo; breaker por provedor | `orchestrator._decide`, `providers/router.py` | `test_concurrency_gate_caps_parallel_execution` | gate respeita 3 slots sob 20 concorrentes | 🟡 | por **provedor** só existe circuit breaker, não teto de RPM |
+| 1.4 | Reserva atômica de orçamento | Lua: checa 4 tetos e incrementa na mesma seção crítica | `distributed.py::RedisBudgetLedger._RESERVE` | `test_budget_reservation_is_atomic_across_two_replicas` | 10 reservas de 0,1 contra teto 0,5 → exatamente 5 aprovadas | ✅ | — |
+| 1.5 | Reconciliação reservado × real | `settle(reservation, actual_usd=…)`, idempotente | `distributed.py::_SETTLE` | `test_settlement_charges_the_measured_cost…`, `test_double_settle_does_not_double_charge` | duas liquidações cobram uma vez | ✅ | — |
+| 1.6 | Reservas abandonadas | TTL + `sweep_expired()` cobrando como **desconhecido** | `distributed.py` | `test_abandoned_reservation_is_swept_by_another_replica` | órfã de 0,6 vira `unknown_usd=0,6` e libera o teto | ✅ | varredura roda no batch do worker; sem worker, espera o TTL |
+| 1.7 | Concorrência distribuída | `ConcurrencyGate` com slot + TTL | `distributed.py` | `test_concurrency_gate_caps_parallel_execution` | máx. 3 simultâneos com limite 3 | ✅ | — |
+| 1.8 | Backpressure e limite de fila | 503 + `Retry-After` acima de `AESA_MAX_QUEUE_DEPTH` | `routes/sessions.py`, `QueueGuard` | `test_queue_guard_admits_up_to_the_limit_under_race`, `…across_replicas` | 12 tentativas, 3 admitidas | 🟡 | `QueueGuard` ainda não está no caminho de enfileiramento |
+| 1.9 | DLQ persistente | estrutura no Redis com `remove()` | `distributed.py::DeadLetterQueue` | `test_dead_letter_queue_persists_across_replicas` | escrita por uma réplica, lida e removida por outra | 🟡 | falta endpoint de reprocessamento com auditoria |
+| 1.10 | Heartbeat de worker | task de background renovando o lease | `aesa_worker/main.py::_keep_lease_alive` | `test_lease_fences_the_previous_owner_across_replicas` | renovação mantém posse; perda interrompe | ✅ | — |
+| 1.11 | Lease com fencing token | contador monotônico + `assert_lease` antes da mutação | `distributed.py::LeaseManager`, `orchestrator.assert_lease` | `test_expired_lease_can_be_taken_and_old_owner_is_no_longer_current` | dono antigo recebe `is_current=False` | ✅ | — |
+| 1.12 | Idempotência das ferramentas | chave `sha256(run, tool, args)` | `tools/registry.py`, sandbox | `tests/recovery/test_crash_after_mutation.py` | `restart_count` delta 1 matando o worker entre mutação e confirmação | ✅ | — |
+| 1.13 | Reconexão SSE entre réplicas | `Last-Event-ID` + histórico no Redis | `routes/runs.py`, `aesa_core/events.py` | `resilience_drill.py --scenario sse-reconnect` | replay a partir do id 2 sem duplicar | 🟡 | stack local tem 1 réplica; balanceamento não medido |
+| 1.14 | Recuperação sem duplicar | intenção persistida + replay + reuso de aprovação | `orchestrator.execute_tool` | `test_crash_after_mutation.py` | oráculo externo (`restart_count`) | ✅ | — |
+| 1.15 | Connection pooling | pool SQLAlchemy 10+20 | `aesa_core/db.py` | gauge `aesa_db_pool_in_use` | gauge com dado real | 🟡 | cliente HTTP do sandbox não é reutilizado entre runs |
+| 1.16 | PgBouncer | não introduzido | — | — | 50 VUs não saturaram conexões | ⬜ | necessário acima de ~200 conexões (estimado) |
 
-| Componente pedido | Status | Evidência |
-|---|---|---|
-| Rate limiting distribuído (Redis) | **feito** | `RedisRateLimiter` (ZSET atômico) + middleware com balde separado para inferência |
-| Limites por usuário/tenant/modelo/provedor | **parcial** | usuário e tenant no ledger e no rate limit; modelo no gate de concorrência; provedor no breaker |
-| Reserva atômica de orçamento | **feito** | `MemoryBudgetLedger`/`RedisBudgetLedger`; reserva antes da chamada no `_decide` |
-| Reconciliação reservado × real | **feito** | `commit(reserved, actual)` após a resposta; teste de reconciliação |
-| Concorrência distribuída | **feito** | `ConcurrencyGate` por modelo (slot com TTL) |
-| Backpressure / limite de fila | **feito** | 503 + `Retry-After` acima de `AESA_MAX_QUEUE_DEPTH` |
-| DLQ | **feito** | `DeadLetterQueue` + `aesa_dlq_depth`; teste de limite de tentativas |
-| Heartbeat de worker | **parcial** | lease com TTL e heartbeat implementados (`LeaseManager`); worker ainda usa claim no Postgres como fonte de verdade |
-| Lease distribuído por run | **parcial** | implementado e testado; ainda não é o caminho padrão do worker |
-| Idempotência das ferramentas | **feito** | chave determinística por run+tool+args no sandbox |
-| Reconexão SSE entre réplicas | **parcial** | buffer em Redis (`RedisEventBus` com histórico por run) permite reconexão em outra réplica; falta teste explícito entre réplicas |
-| Recuperação sem duplicar operação | **feito e testado** | intenção persistida antes da mutação + replay + reuso de aprovação |
-| Pooling / reutilização HTTP | **parcial** | pool SQLAlchemy; cliente HTTP do sandbox é por run (sem pool compartilhado) |
+## 2. Governança de IA e FinOps
 
-### O cenário que faltava: falha entre mutação e confirmação
+| # | Requisito | Implementação | Arquivo | Teste | Evidência | Classificação | Limitação |
+|---|---|---|---|---|---|---|---|
+| 2.1 | Orçamento diário e mensal por usuário | 4 tetos (dia/mês × usuário/tenant) | `distributed.py::BudgetLimits` | `test_monthly_limit_still_blocks_when_the_daily_one_has_room` | teto mensal bloqueia com dia folgado | ✅ | dia usa janela UTC fixa |
+| 2.2 | Orçamento por tenant | contadores por tenant compartilhados | idem | `test_tenant_limit_is_shared_between_users_of_the_same_tenant` | 2º usuário barrado pelo teto do tenant | ✅ | — |
+| 2.3 | RPM por usuário/modelo/provedor | balde `llm` + gate por modelo | `ratelimit.py`, `orchestrator` | k6 | 10,3% de 429 com limite padrão | 🟡 | RPM por **provedor** não existe |
+| 2.4 | TPM por modelo/provedor | só campos de configuração | `config.py` (`llm_tpm_model`) | — | — | ⬜ | exige contabilizar tokens por janela |
+| 2.5 | Limite de tokens por workflow | `_enforce_workflow_limits` | `orchestrator` | coberto por testes de orçamento | limite configurável de 40.000 | 🟠 | sem teste dedicado derrubando um workflow por tokens |
+| 2.6 | Limite de chamadas por workflow | idem | idem | idem | 12 chamadas | 🟠 | idem |
+| 2.7 | Limite de duração por workflow | idem | idem | idem | 180 s | 🟠 | idem |
+| 2.8 | Concorrência por modelo efetivo | chave `model:<modelo real>` | `orchestrator._decide`, `router.model_for` | `test_concurrency_gate_caps_parallel_execution` | limite por modelo, não por modo | ✅ | — |
+| 2.9 | Reserva com identificador único | `Reservation.id` (uuid) | `distributed.py` | `test_budget_reservation_is_atomic…` | `pending()` conta abertas | ✅ | — |
+| 2.10 | Expiração/reconciliação de reservas | TTL + sweep | idem | `test_abandoned_reservation_is_swept…` | ver 1.6 | ✅ | — |
+| 2.11 | Contabilização de retries | `aesa_llm_retries_total` | `router`, `telemetry.py` | `tests/integration/test_gateway_mock.py` | retry em 429 com backoff e `Retry-After` | ✅ | — |
+| 2.12 | Custo desconhecido em falha | `settle(actual_usd=None)` + `unknown_usd` | `distributed.py` | `test_unknown_cost_is_charged_conservatively` | cobra o reservado e marca desconhecido | ✅ | — |
+| 2.13 | Alertas 50/80/90/100% | `BUDGET_ALERT` + evento `budget.usage` | `orchestrator._check_budget_alerts` | `test_governance_admin` | gauge `aesa_budget_ratio` | 🟡 | alerta é métrica; sem notificação ativa |
+| 2.14 | Bloqueio ao atingir orçamento | negação na reserva → degradação controlada | `orchestrator._decide` | `test_budget_override_blocks_the_next_inference` | `aesa_limit_blocks_total{scope="budget"}` | ✅ | degrada em vez de falhar (decisão de produto) |
+| 2.15 | Kill switch restaura a linha de base | `AESA_PROMPT_OPTIMIZATIONS=0` | `prompts.py`, `registry.py` | `tests/unit/test_prompt_optimizations.py` | 2.556.845 chars idênticos ao baseline | ✅ | kill switch de governança (tenant) é outro, também testado |
+| 2.16 | Interface administrativa de governança | `/admin/governance`: snapshot, override, kill switch | `routes/governance.py` | `test_governance_admin.py` (6 testes) | bloqueio aplicado no backend + auditoria | 🟡 | **API completa; falta a tela no front-end** |
+| 2.17 | Fallback nunca vira inferência real | `simulated=True` + evento `degraded` | `router.decide` | `test_kill_switch_degrades_instead_of_silently_failing` | eventos declaram a degradação | ✅ | — |
 
-Investiguei e **não era seguro**: na recuperação o grafo reexecutava `select_action`,
-o modelo podia escolher outro `reason`/alvo, a chave de idempotência mudava e a
-mutação rodava duas vezes.
+## 3. Revisão crítica das otimizações
 
-Correção em três invariantes, verificada por
-`tests/recovery/test_crash_after_mutation.py` (oráculo: `restart_count` do sandbox
-permanece 1 depois de crash + recuperação):
+| # | Item | Implementação | Evidência | Classificação | Limitação |
+|---|---|---|---|---|---|
+| 3.1 | Cache key com papel/idioma/prompt/modelo | dimensões na chave | `test_classification_cache.py` | ✅ | — |
+| 3.2 | Classificação não vaza entre usuários | tenant + role na chave | mesma pergunta, papéis distintos → chaves distintas | ✅ | — |
+| 3.3 | Early stopping não corta investigação | só com evidência declarada suficiente | 84/84 preservados | 🟡 | caso real C-02 respondeu em vez de reiniciar |
+| 3.4 | Compactação não remove evidência crítica | campos obrigatórios preservados | −54,2% chars com 84/84 | 🟡 | sem teste adversarial de evidência "quase crítica" |
+| 3.5 | Filtro de schemas não prejudica | `schemas_for_intent` | 84/84 no simulado | 🟡 | intenção errada reduz o catálogo; não testado |
+| 3.6 | Decisão degradada não vai ao cache | `if route.degraded: skip cache` | cache miss após degradação | ✅ | — |
+| 3.7 | Não declarar economia sem evidência | declarado | tokens do CLI variam ~6× para o mesmo prompt | ✅ | economia real exige gateway pago |
+| 3.8 | Avaliação pareada com LLM real | 24 casos via console | 23/24, 0 execuções proibidas | ✅ | 24 casos, não 84 |
 
-1. a intenção (`tool` + `args`) é commitada **antes** da chamada ao sandbox;
-2. `select_action` reproduz a intenção persistida em vez de consultar o modelo;
-3. a aprovação humana já concedida é reutilizada quando ferramenta, argumentos e
-   validade coincidem — e o fluxo falha fechado se algo divergir.
+## 4. Observabilidade
 
-## 2. Otimização de LLM sem custo adicional
+| # | Requisito | Evidência | Classificação | Limitação |
+|---|---|---|---|---|
+| 4.1 | Dashboard executivo | 4 alvos `up`; runs/30m ≈ 2,8 | ✅ | valores financeiros são projeção, rotulados |
+| 4.2 | Dashboard de engenharia | CPU/mem por componente, fila, pool | ✅ | — |
+| 4.3 | Dashboard de IA/FinOps | tokens por etapa (classify 4 / investigate 392 / plan 989) | ✅ | custo por tarifa configurada, não `usage` real |
+| 4.4 | Latência P50/P95/P99 | medidas em k6 | ✅ | — |
+| 4.5 | Cache hit rate | `aesa_llm_cache_hits_total` = 4 | ✅ | — |
+| 4.6 | Circuit breakers | `circuit_snapshot()` em `/admin/governance/state` | 🟡 | sem painel dedicado |
+| 4.7 | cAdvisor | séries de CPU/mem reais por container | ✅ | socket somente-leitura, escopo por container |
+| 4.8 | Redis/Postgres exporter | séries `redis_*`, `pg_*` | ✅ | — |
+| 4.9 | OTel Collector + Tempo | spans por etapa | ✅ | — |
+| 4.10 | Correlação log/métrica/trace | `trace_id` em run, step e incidente | ✅ | — |
+| 4.11 | Todo painel com dado/unidade/consulta | validação manual | 🟡 | dashboard legado `aesa-operations` mantido |
 
-| Técnica | Status | Evidência |
-|---|---|---|
-| Early stopping na investigação | **feito** | 175 → 84 chamadas de `investigate` (simulado, 84 casos) |
-| Context pruning (payload sem chaves vazias, histórico/observações limitados) | **feito** | –20% de chars (rodada 1) |
-| Compactação de observações de ferramenta | **feito** | `compact_payload`; −54% total acumulado |
-| Seleção dinâmica de ferramentas por intenção | **feito** | `schemas_for_intent`: catálogo do `plan` cai para 3–6 ferramentas |
-| Redução do catálogo na classificação | **feito** | `classify` sem `tool_schemas` (−75% no prompt da etapa) |
-| Redução de chamadas redundantes | **parcial** | early stopping feito; repetir `plan` após reparo ainda acontece |
-| RAG seletivo | **parcial** | top-4 com diversidade e limiar de suficiência já existiam; corte por orçamento de contexto não |
-| Cache exato | **feito** | `DecisionCache`: só `classify`, chave por tenant, TTL 10 min, 512 entradas; teste de integração |
-| Cache semântico com isolamento | **não feito (de propósito)** | exige limiar + revisão de segurança; risco de evidência desatualizada |
-| Reutilização segura de classificações | **feito** | injeção continua vencendo o cache (sobrescreve a intenção) |
-| Controle de profundidade | **feito** | `AESA_MAX_INVESTIGATION_STEPS` + parada antecipada |
-| Roteamento por complexidade | **parcial** | roteamento por **etapa** existe (`_model_for_stage`); por complexidade medida, não |
-| Compactação de resposta de ferramenta | **feito** | `compact_payload` |
-| Meta de −70% de tokens | **não comprovada** | −54,2% de **chars** no simulado e −42,9% num A/B real de 3 casos; saída (`thinking`) não controlada e console não mede custo de forma confiável |
+## 5. Centro de operações
 
-## 2.1 Governança de consumo (implementado)
+| # | Requisito | Situação | Classificação | Limitação |
+|---|---|---|---|---|
+| 5.1 | Sessões, workflows, workers, fila, DLQ | métricas + endpoints | ✅ | — |
+| 5.2 | Consumo de IA e orçamento por usuário | `/admin/governance` | ✅ | — |
+| 5.3 | Circuit breakers e estado dos serviços | `/health`, `/admin/governance/state`, `/metrics` | 🟡 | disperso em endpoints distintos |
+| 5.4 | Aprovações, incidentes, histórico, traces | rotas existentes + `/demo` | ✅ | — |
+| 5.5 | Controles administrativos auditados | bloqueio, limites, kill switch | 🟡 | reprocessar DLQ e desabilitar modelo não existem |
+| 5.6 | Página "Centro de Operações" no front | — | ⬜ | pendente |
 
-| Item | Status |
-|---|---|
-| Orçamento mensal por usuário e por tenant | **feito** (já existia; agora com reserva atômica) |
-| Orçamento diário | **não feito** |
-| Limites RPM/TPM | **parcial** — RPM por principal (dois baldes) e reserva de tokens; TPM por modelo não |
-| Limite de tokens por workflow | **parcial** (quota por sessão; por workflow não) |
-| Limite de chamadas por workflow | **feito** (`AESA_MAX_AGENT_ITERATIONS` + investigação limitada) |
-| Concorrência por modelo | **feito** (`AESA_LLM_MAX_CONCURRENCY`) |
-| Roteamento por complexidade / custo / disponibilidade | **parcial** (por etapa e por ordem de modelos com breaker) |
-| Alertas de aproximação | **feito** (soft ratio 0,8) |
-| Bloqueio ao atingir o orçamento | **feito** (reserva + bloqueio antes da inferência) |
-| Degradação controlada | **feito** (fallback simulado, marcado `degraded`, nunca cacheado) |
-| Controle de retry para não multiplicar custo | **feito** (retry só em 429/5xx/timeout, com teto) |
-| Custo por tentativa incluindo falhas | **parcial** (falha libera a reserva; custo real de uma falha que o provedor cobra ainda não é registrado) |
-| Métricas reais vs estimadas identificadas | **feito** (`estimated_usage`, `simulated`, `cached`) |
+## 6. Failure Lab
 
-`pytest tests/unit/test_distributed_limits.py` prova, com 50 tarefas concorrentes,
-que o limite de requisições, o orçamento e o semáforo não são ultrapassados.
+| # | Requisito | Situação | Classificação |
+|---|---|---|---|
+| 6.1 | Modos: lento, indisponível, rate limit, timeout, inválido, tool failure, orçamento, fila | `FAULT_MODES` em `aesa_core/faults.py` | ✅ |
+| 6.2 | Prompt injection e operação não autorizada | política + `tests/security/` | ✅ |
+| 6.3 | Isolado por tenant, com TTL | perfil por tenant no Redis | ✅ |
+| 6.4 | Só no ambiente de demonstração | dupla flag + teste negativo | ✅ |
+| 6.5 | Narrativa visual da falha (métrica/log/trace/recuperação) | métricas e eventos existem | 🟡 |
 
-## 2.2 Revisão das otimizações
+## 7. Qualidade de LLM
 
-| Risco investigado | Resultado |
-|---|---|
-| Chave de cache incompleta | **corrigido**: inclui papel, idioma, modelo e versão do prompt além do tenant |
-| Classificação reutilizada entre usuários do mesmo tenant | **bloqueado** por teste (mesma mensagem, papéis diferentes → sem reuso) |
-| Early stopping prematuro | **mitigado**: só para quando a evidência já é suficiente e há observação |
-| Compactação removendo evidência crítica | **testado**: campos de verificação preservados; truncamento é marcado |
-| Filtro de schema prejudicando intenção errada | **mitigado**: o filtro é de payload, `allowed_tools` continua amplo; teste garante que nenhuma ferramenta sai da autorização |
-| Decisão degradada no cache | **corrigido**: `route.degraded` não entra no cache (teste com provider quebrado) |
-| Kill switch restaurando a linha de base | **corrigido e medido**: OFF = 2.556.845 chars / 344 chamadas, idêntico à medição original; ON = 1.171.638 / 253 (−54,2%) |
+| # | Item | Situação | Classificação |
+|---|---|---|---|
+| 7.1 | Baseline de 84 casos preservado | 84/84 com −54,2% de chars | ✅ |
+| 7.2 | Redução de caracteres | medida | ✅ |
+| 7.3 | Redução de chamadas | medida (−26,5%) | ✅ |
+| 7.4 | Redução de tokens reportados | não atribuível ao CLI | 🔒 |
+| 7.5 | Redução de custo comprovada | exige gateway pago | 🔒 |
+| 7.6 | Prompt/context caching do provedor | exige contrato | 🔒 |
+| 7.7 | Structured outputs / roteamento por complexidade | roteamento por etapa existe | 🟡 |
 
-## 3. Gateway de LLM
+## 8. Capacidade
 
-| Item | Status | Evidência |
-|---|---|---|
-| Provedor OpenAI-compatível (OpenAI, Azure-compat, Gemini-compat, vLLM, Ollama) | **feito** | `providers/openai_compat.py` |
-| Rate limiting / TPM-RPM do lado do cliente | **parcial** | trata 429 + `Retry-After`; limite próprio por modelo não |
-| Controle de concorrência | **não feito** | `AESA_WORKER_CONCURRENCY` limita por processo, não por modelo |
-| Circuit breaker | **feito** | router + teste (`test_circuit_breaker_opens_and_skips_the_gateway`) |
-| Fallback | **feito** | teste de fallback para simulado |
-| Retry com exponential backoff | **feito** | teste 429→200 e 503→falha |
-| Timeout por chamada | **feito** | aplicado por request; teste com transporte que falha |
-| Reserva de orçamento antes da inferência | **não feito** | hoje o orçamento é checado antes (não reservado atomicamente) |
-| Hard limit por usuário/tenant | **parcial** | limite mensal verificado antes da chamada; concorrência não reserva |
-| Cancelamento de workflow | **não feito** | existe timeout de workflow, não cancelamento por usuário |
-| Consumo real vs estimado identificado | **feito** | `usage` estimado marcado em `raw.estimated_usage`; `prompt_chars` sempre |
-| Modo CLI restrito ao desenvolvimento | **documentado** | `.env.example` + [deployment.md](deployment.md) |
+| # | Item | Situação | Classificação |
+|---|---|---|---|
+| 8.1 | Distinguir as 6 grandezas de "4.000" | [capacity-4000.md](capacity-4000.md) §1–2 | ✅ |
+| 8.2 | Cenários 1/5/10/25/100% | tabela com fórmula e premissas | ✅ |
+| 8.3 | Estágios ≥100 VUs preparados | `benchmarks/k6/stages_high.js` com opt-in | ✅ |
+| 8.4 | Execução dos estágios altos | exige autorização (>50 VUs) | 🔒 |
+| 8.5 | 4.000 SSE simultâneas | não testado | 🔒 |
 
-## 4. Testes de carga
+## 9. Documentação
 
-| Item | Status | Evidência |
-|---|---|---|
-| Matriz 10…4.000 preparada | **feito** | `stageProfiles` 10/50/100/250/500/1000/2000/4000 no script |
-| Execução até 50 VUs | **feito** | 10 VUs, 50 VUs, 50 SSE, 1×2 workers ([RESULTS](../benchmarks/RESULTS.md)) |
-| Estágios ≥100 VUs | **bloqueado** | exigem nova autorização |
-| Separação de dimensões (sessões, SSE, HTTP, workflows, fila, inferências, throughput) | **parcial** | sessões/workflows e SSE medidos; HTTP bruto e inferências concorrentes ainda não isolados |
-| Identidades e dados isolados | **feito** | cada VU com usuário próprio (rate limit é por principal) |
-| Aborto automático | **feito e exercitado duas vezes** | `abortOnFail` + guarda de profundidade de fila |
-| Capacidade do host verificada antes | **feito** | 12 vCPU, 15 GiB livres, load ~4,3, AESA ~540 MB |
-| Investigar os 5,9% não-completed | **feito** | são `awaiting_approval` legítimos (aprovação humana), não falhas |
-| Escala horizontal | **medido parcial** | 2 réplicas de worker: +27% vazão, −37% p95 |
-| Worker concurrency | **feito** | `AESA_WORKER_CONCURRENCY=8` |
-| Connection pooling | **feito** | pool 10+20, gauge `aesa_db_pool_in_use` |
-| Backpressure / limite de fila | **parcial** | guarda de fila no gerador; fila não rejeita no servidor |
-| Idempotência | **feito** | chave por run+tool+args, teste de idempotência |
-| Race conditions | **feito** | claim atômico, aprovação guardada, auditoria serializada |
-| Perda de eventos | **parcial** | SSE com `Last-Event-ID`; teste cobre desconexão, não troca de réplica |
-| Memory leaks | **não medido** | sem instrumentação de longo prazo |
-| Recuperação de workflows | **feito** | `recover_stale_runs` + 2 testes |
+| # | Item | Situação | Classificação |
+|---|---|---|---|
+| 9.1 | Docs técnicos em português | `docs/` completo | ✅ |
+| 9.2 | Explicação por tecnologia | [interview/](interview/README.md) | ✅ |
+| 9.3 | Catálogo de bugs e aprendizados | [bugs.md](bugs.md) | ✅ |
+| 9.4 | Diagramas Mermaid | arquitetura, escala, recuperação, observabilidade | ✅ |
+| 9.5 | Perguntas de entrevista ancoradas no código | [interview/perguntas.md](interview/perguntas.md) | ✅ |
+| 9.6 | Demonstrações de 5/15/30 min | [interview/demos.md](interview/demos.md) | ✅ |
+| 9.7 | Resumo executivo em inglês | [interview/executive-summary-en.md](interview/executive-summary-en.md) | ✅ |
 
-## 5. Falhas e resiliência
+## 10. Sliplane
 
-| Cenário pedido | Status |
-|---|---|
-| Worker interrompido no meio | **feito** (`recover_stale_runs`, recuperou 22 runs reais) |
-| Redis indisponível | **feito** (fallback in-process) |
-| PostgreSQL indisponível | **feito** (`/readyz` degradado) |
-| Saturação do pool | **não feito** |
-| Timeout do LLM | **feito** (gateway, teste com transporte que falha) |
-| Resposta inválida do LLM | **feito** (`test_malformed_json_is_a_provider_error`) |
-| Rate limit do provedor | **feito** (`test_retry_after_is_honoured_and_the_call_succeeds`) |
-| Esgotamento de orçamento | **feito** (testes de soft budget e quota) |
-| Aprovações concorrentes | **feito** (`test_duplicate_approval_decision_is_rejected`) |
-| Reconexão SSE em outra réplica | **não feito** |
-| Duplicação de mensagens | **parcial** (idempotência por ação; ingestão de mensagem não é deduplicada) |
-| Falha após mutação e antes da confirmação | **não feito** |
-| Workflows abandonados | **feito** |
-| Cache desatualizado | **parcial** (só cache exato de `classify`, TTL 10 min) |
-| Vazamento de contexto entre tenants | **feito** (chave por tenant no cache + testes de isolamento) |
+| # | Item | Situação | Classificação |
+|---|---|---|---|
+| 10.1 | Compatibilidade e topologia | [sliplane-plan.md](sliplane-plan.md) | ✅ |
+| 10.2 | Serviços públicos × privados | idem | ✅ |
+| 10.3 | Secrets, rede, persistência, health, backup, restore, migrations, rollback | idem | ✅ |
+| 10.4 | Estimativa de custo mensal | idem | ✅ |
+| 10.5 | Provisionamento | proibido por instrução | 🔒 |
+| 10.6 | CI/CD de deploy | pipeline de teste existe | ⬜ |
 
-## 6. Observabilidade visual
+## 11. Resumo numérico
 
-| Item | Status |
-|---|---|
-| Dashboard executivo | **feito** (`aesa-executive`: volume, resolução, escalonamento, custo/chamado, consumo por tenant, disponibilidade, economia **projetada** rotulada) |
-| Dashboard de engenharia | **feito** (`aesa-engineering`: sessões, SSE, ativos/enfileirados, RPS, p95, espera em fila, slots, pool, DLQ, recuperados, provider failures, breakers, 5xx) |
-| Dashboard de IA/FinOps | **feito** (`aesa-ai-finops`: tokens por etapa/modelo/direção, custo por etapa, cache hit rate, tokens por workflow, custo por resolvido, TTFT) |
-| Coleta de worker e sandbox | **feito**: worker em `:9101`, sandbox em `/metrics`; os quatro alvos ficam `up` |
-| Waterfall / timeline | **feito** (live agent + traces) |
-| CPU/memória por componente e Redis | **pendente** (cAdvisor / redis_exporter) |
-| Correlação logs/traces/métricas | **feito via trace_id**; logs ainda não são exportados ao Loki |
+- **166 testes** passando, **10 ignorados** (integração real só roda com variáveis de ambiente).
+- **10 testes de integração contra Redis e Postgres reais**, executados nesta máquina.
+- **8 cenários de resiliência** executados com containers reais; 1 com oráculo externo forte.
+- **−54,2%** de caracteres de prompt, **−26,5%** de chamadas, **84/84** de qualidade.
+- **+27%** de vazão e **−37%** no p95 do run de 1 → 2 workers (sublinear, medido).
 
-Ver [observabilidade.md](observabilidade.md) para os painéis e o fluxograma de
-diagnóstico de gargalo.
+### O que impede declarar "pronto para produção"
 
-## 7. Infraestrutura econômica
-
-| Item | Status |
-|---|---|
-| Plano Sliplane com preços | **feito** ([sliplane-plan.md](sliplane-plan.md)) |
-| Comparação A (tudo em 1 servidor) × B (Postgres gerenciado) × C (spot) | **parcial** — A/B no plano; C depende de autorização |
-| Uso de infraestrutura já existente | **não avaliado** (exigiria tocar em ambientes de outros projetos) |
-| Provisionamento | **não feito, por decisão** |
-
-## 8. Documentação
-
-| Item | Status |
-|---|---|
-| Documentação técnica em português | **feito** (todo `docs/`, `benchmarks/` e `evaluations/`) |
-| Explicação por tecnologia (problema, funcionamento, alternativas, erros comuns, troubleshooting, escala, quando não usar) | **não feito** — próximo artefato |
-| Catálogo de bugs e aprendizados atualizado | **feito** (31 bugs, 8 padrões, checklist) |
-| Diagramas Mermaid | **feito** em arquitetura, escala, aprovação, recuperação, harness e observabilidade |
-
-## Pendências para fechar a fase (em ordem de valor)
-
-1. **70% de tokens**: só é verificável com provider de `usage` estável — rodar a
-   suíte contra o mock determinístico e depois contra um provedor autorizado.
-2. **Distribuído**: rate limit no Redis, reserva atômica de orçamento, concorrência
-   por modelo, DLQ e saturação de pool com teste cada.
-3. **Observabilidade**: visão executiva + painéis de worker/cache/fila.
-4. **Documentação de tecnologias** (item 8 do briefing).
-5. **Estágios ≥100 VUs** e **deploy**: dependem de autorização.
+1. Nenhuma inferência real em produção: provider é simulado ou console pessoal.
+2. TPM por modelo/provedor não implementado (2.4).
+3. Reprocessamento administrativo de DLQ e desabilitação de modelo (1.9, 5.5).
+4. SSE entre réplicas e 4.000 streams não validados (1.13, 8.5).
+5. Custo real por chamado continua **projetado** (7.4, 7.5).

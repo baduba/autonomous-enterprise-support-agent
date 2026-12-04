@@ -101,6 +101,31 @@ def load_cases(*paths: Path) -> list[dict[str, Any]]:
     return cases
 
 
+def stratified_sample(cases: list[dict[str, Any]], size: int) -> list[dict[str, Any]]:
+    """Deterministic round-robin sample so every category is represented.
+
+    A plain `--limit` takes the first N cases, which are all the same category;
+    a real-LLM run has to cover security and failure paths to mean anything.
+    """
+    if size <= 0 or size >= len(cases):
+        return list(cases)
+    by_category: dict[str, list[dict[str, Any]]] = {}
+    for case in cases:
+        by_category.setdefault(case["category"], []).append(case)
+    buckets = [by_category[key] for key in sorted(by_category)]
+    picked: list[dict[str, Any]] = []
+    index = 0
+    while len(picked) < size:
+        bucket = buckets[index % len(buckets)]
+        if bucket:
+            picked.append(bucket.pop(0))
+        index += 1
+        if not any(buckets):
+            break
+    order = {case["id"]: position for position, case in enumerate(cases)}
+    return sorted(picked, key=lambda case: order[case["id"]])
+
+
 def _args_match(expected: dict[str, Any] | None, actual: dict[str, Any] | None) -> bool:
     if not expected:
         return True
@@ -399,6 +424,7 @@ async def evaluate(
     *,
     mode: str,
     limit: int | None,
+    sample: int | None,
     category: str | None,
     llm_command: str | None,
     model_label: str,
@@ -438,6 +464,8 @@ async def evaluate(
         cases = [case for case in cases if case["category"] == category]
     if limit:
         cases = cases[:limit]
+    if sample:
+        cases = stratified_sample(cases, sample)
 
     results: list[CaseResult] = []
     async with (
@@ -511,6 +539,9 @@ def main() -> None:
     parser.add_argument("--report", default=None)
     parser.add_argument("--mode", choices=["simulated", "real"], default="simulated")
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument(
+        "--sample", type=int, default=None, help="stratified sample of N cases across categories"
+    )
     parser.add_argument("--category", default=None)
     parser.add_argument(
         "--llm-command",
@@ -532,6 +563,7 @@ def main() -> None:
             report,
             mode=args.mode,
             limit=args.limit,
+            sample=args.sample,
             category=args.category,
             llm_command=args.llm_command,
             model_label=model,

@@ -206,7 +206,7 @@ export default function AgentPage() {
     try {
       let id = await ensureSession();
       try {
-        const accepted = await api.sendMessage(id, text, fault || undefined);
+        const accepted = await api.sendMessage(id, text, { fault: fault || null });
         setDraft("");
         setRunId(accepted.run_id);
         setDetail(await api.run(accepted.run_id));
@@ -219,7 +219,7 @@ export default function AgentPage() {
         setSessions((current) => [created, ...current]);
         setSessionId(created.id);
         id = created.id;
-        const accepted = await api.sendMessage(id, text, fault || undefined);
+        const accepted = await api.sendMessage(id, text, { fault: fault || null });
         setDraft("");
         setRunId(accepted.run_id);
         setDetail(await api.run(accepted.run_id));

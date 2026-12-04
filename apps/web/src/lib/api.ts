@@ -249,24 +249,42 @@ export const api = {
     ),
   scenarios: () => apiFetch<{ scenarios: Scenario[] }>("/scenarios", { token: null }),
   sessions: () => apiFetch<{ items: SessionSummary[]; total: number }>("/sessions"),
-  session: (id: string) =>
+  session: (id: string, token?: string) =>
     apiFetch<{ session: SessionSummary; messages: ChatMessage[]; runs: Record<string, unknown>[] }>(
       `/sessions/${id}`,
+      { token },
     ),
-  createSession: (title?: string) =>
-    apiFetch<SessionSummary>("/sessions", { method: "POST", body: JSON.stringify({ title }) }),
-  sendMessage: (sessionId: string, content: string, fault?: string) =>
+  createSession: (title?: string, token?: string) =>
+    apiFetch<SessionSummary>("/sessions", {
+      method: "POST",
+      body: JSON.stringify({ title }),
+      token,
+    }),
+  sendMessage: (
+    sessionId: string,
+    content: string,
+    options: { fault?: string | null; scenario?: string | null; token?: string } = {},
+  ) =>
     apiFetch<{ run_id: string; session_id: string; message_id: string; status: string }>(
       `/sessions/${sessionId}/messages`,
-      { method: "POST", body: JSON.stringify({ content, fault }) },
+      {
+        method: "POST",
+        body: JSON.stringify({
+          content,
+          fault: options.fault ?? null,
+          scenario: options.scenario ?? null,
+        }),
+        token: options.token,
+      },
     ),
-  run: (id: string) => apiFetch<RunDetail>(`/runs/${id}`),
+  run: (id: string, token?: string) => apiFetch<RunDetail>(`/runs/${id}`, { token }),
   approvals: (status?: string) =>
     apiFetch<Approval[]>(`/approvals${status ? `?status=${status}` : ""}`),
-  decide: (id: string, decision: "approved" | "rejected", note?: string) =>
+  decide: (id: string, decision: "approved" | "rejected", note?: string, token?: string) =>
     apiFetch<Approval>(`/approvals/${id}/decision`, {
       method: "POST",
       body: JSON.stringify({ decision, note }),
+      token,
     }),
   incidents: () => apiFetch<{ items: Incident[]; total: number }>("/incidents"),
   incidentStats: () =>

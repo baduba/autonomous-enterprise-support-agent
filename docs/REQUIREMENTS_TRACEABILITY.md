@@ -138,42 +138,42 @@ Audited: 2026-12-03 · baseline commit `ec44324` · 78 tests · evaluation datas
 
 | Req | Status | Evidence |
 |---|---|---|
-| OpenTelemetry on the whole app | **IP** | HTTP/httpx only at audit time |
-| Correlate correlation/session/incident/trace IDs | **IP** | `trace_id` on runs, `x-request-id` on responses; incident linkage via `run.state.incident_ref`, no trace→incident join |
-| Spans for classification/retrieval/inference/tool/policy/approval/execution/verification | **NI** | Only HTTP spans existed |
+| OpenTelemetry on the whole app | **IV** | HTTP/httpx plus explicit spans: `agent.<node>`, `llm.decide`, `tool.execute`, `policy.evaluate` (`tests/integration/test_observability.py`) |
+| Correlate correlation/session/incident/trace IDs | **IV** | `runs.trace_id`, `incidents.trace_id`, `x-request-id`; incident↔trace join asserted by `test_escalated_incident_carries_the_trace_id` |
+| Spans for classification/retrieval/inference/tool/policy/approval/execution/verification | **IV** | one span per workflow node plus `llm.decide`/`tool.execute`/`policy.evaluate` children |
 | Request rate, error rate, P50/P95/P99 | **IV** | Prometheus histograms + dashboard |
-| Time to first token | **INV** | Histogram declared, never observed |
-| Tokens/request, cost/session | **IV** | `llm_usage` rows + FinOps page |
-| Tool success rate, agent loop count | **IV** | `aesa_tool_calls_total`, `run_steps` |
-| Queue depth | **IV** | `aesa_queue_depth` (Redis), dashboard |
-| Concurrent sessions / active workflows | **IP** | `aesa_active_runs` exists; `aesa_concurrent_sessions` declared but not updated |
+| Time to first token | **IV** | `aesa_ttft_seconds` observed on the first step of every run |
+| Tokens/request, cost/session | **IV** | `llm_usage` rows (with `stage`), FinOps page, run detail |
+| Tool success rate, agent loop count | **IV** | `aesa_tool_calls_total`, `run_steps`, `avg_agent_iterations` |
+| Queue depth | **IV** | `aesa_queue_depth` refreshed by the metrics endpoint |
+| Concurrent sessions / active workflows | **IV** | `aesa_concurrent_sessions`, `aesa_worker_active_runs`, `aesa_active_runs` all updated |
 | Autonomous resolution / escalation rate | **IV** | From run outcomes |
 | Policy violations | **IV** | `aesa_policy_decisions_total{decision="deny"}` |
 | CPU/memory | **IP** | Available via container/cAdvisor; not wired into the app pipeline |
 | Provisioned dashboards + alerts | **IV** | 14-panel dashboard, 7 alert rules |
 | Avoid high-cardinality labels | **IV** | IDs stay in traces/logs; OTel transform drops them |
-| Waterfall of agent stages | **NI** | Timeline exists but no duration waterfall |
+| Waterfall of agent stages | **IV** | per-step `started_at`/`latency_ms` rendered as a waterfall in the Live Agent page |
 
 ## 10. FinOps
 
 | Req | Status | Evidence |
 |---|---|---|
 | Model routing by complexity | **IP** | Stage→model index mapping; not complexity-based |
-| Configurable models | **IV** | `AESA_LLM_ALLOWED_MODELS`, CLI console |
+| Configurable models | **IV** | `AESA_LLM_ALLOWED_MODELS`, CLI console, per-million pricing knobs |
 | Budget per user/tenant | **IV** | `budget_snapshot`, monthly limits |
-| Hard budget limit | **IP** | Exhausted budget disables real providers (falls back to simulated) and is recorded, but there is no explicit error/notification |
-| Soft budget alert | **NI** | Not implemented |
-| Token limits | **IP** | `max_output_tokens` cap; no per-session token quota |
-| Concurrency limit | **NI** | No per-model semaphore |
+| Hard budget limit | **IV** | Exhausted budget blocks the provider, records the reason and escalates instead of spending |
+| Soft budget alert | **IV** | `AESA_BUDGET_SOFT_RATIO` (0.8) → `aesa_budget_soft_alert` + run note (`test_soft_budget_alert_appears_in_the_run_and_the_summary`) |
+| Token limits | **IV** | `max_output_tokens` plus per-session quota `AESA_SESSION_TOKEN_QUOTA` (`test_session_token_quota_blocks_billable_providers`) |
+| Concurrency limit | **NI** | No per-model semaphore; the worker cap and rate limiter bound it indirectly |
 | Response cache for eligible calls | **IV** | Router cache with TTL; hit flag persisted |
 | Provider fallback | **IV** | Ordered models + simulated fallback |
 | Circuit breaker | **IV** | `CircuitBreaker` with snapshot in `/observability/overview` |
-| Context control | **IP** | Prompt truncates observations/evidence; no token-budget budgeting algorithm |
+| Context control | **IP** | Prompt truncates observations/evidence; no token-budget algorithm |
 | Cost estimate before execution | **NI** | Only actual usage is recorded |
-| Real cost recorded | **IV** | Per-call cost with price table + CLI pricing |
-| Financial impact with configurable assumptions | **IV** | `financial_impact()` + UI assumptions |
-| Cost per tool/workflow | **NI** | Usage is not attributed to node/tool |
-| Cost per resolved ticket | **IP** | Derivable from run totals; not surfaced as a metric |
+| Real cost recorded | **IV** | Per-call cost with price table + CLI pricing (0 by default, tokens real) |
+| Financial impact with configurable assumptions | **IV** | `financial_impact()` + UI assumptions, measured vs projected separated |
+| Cost per tool/workflow | **IV** | `llm_usage.stage` attribution + cost-by-stage and cost-by-tool tables |
+| Cost per resolved ticket | **IV** | `/finops/summary` → `cost_per_resolved` |
 | Dashboard separating real/estimated/simulated/projected | **IV** | Observability page |
 
 ## 11. Scalability
@@ -181,33 +181,35 @@ Audited: 2026-12-03 · baseline commit `ec44324` · 78 tests · evaluation datas
 | Req | Status | Evidence |
 |---|---|---|
 | Async APIs, stateless services, external state | **IV** | Postgres/Redis; no in-process session state (event bus aside) |
-| Connection pooling | **IV** | SQLAlchemy pool, sizes configured |
-| Queues and workers | **IV** | `AESA_RUN_DISPATCH=queue` + worker with atomic claim |
-| Backpressure / concurrency limits | **IP** | Rate limit + queue; no per-model concurrency gate |
-| Efficient streaming, graceful shutdown | **IP** | SSE replay + task cancellation on shutdown; not validated under load |
-| Reconnect and resume | **IV** | SSE `Last-Event-ID`; approval resume |
-| Progressive load tests 10…4000 | **NI** | Scripts only |
-| Distinguish connected vs requesting vs workflows vs inferences | **IP** | Metrics partially exist; benchmark must separate them |
-| Mock vs real LLM benchmark modes | **IV** | Script supports both; only mock is meant for capacity claims |
-| Record hardware/config/results | **NI** | `benchmarks/RESULTS.md` intentionally empty |
-| No capacity claim without evidence | **IV** | README states the target is a goal |
+| Connection pooling | **IV** | SQLAlchemy pool, sizes configured and exposed as a gauge |
+| Queues and workers | **IV** | `AESA_RUN_DISPATCH=queue` + worker with atomic claim, `AESA_WORKER_CONCURRENCY=8` |
+| Backpressure / concurrency limits | **IP** | Rate limit + worker concurrency; no per-model gate |
+| Efficient streaming, graceful shutdown | **IP** | SSE replay + task cancellation; not validated under load |
+| Reconnect and resume | **IV** | SSE `Last-Event-ID`; approval resume; SSE closes on paused runs |
+| Progressive load tests 10…4000 | **IP** | 10 VUs measured and recorded; higher stages are documented as projection, not run |
+| Distinguish connected vs requesting vs workflows vs inferences | **IV** | k6 reports iterations, requests and workflow outcomes separately; gauges separate sessions/runs/queue |
+| Mock vs real LLM benchmark modes | **IV** | Script supports both; only the simulated provider is used for capacity claims |
+| Record hardware/config/results | **IV** | `benchmarks/RESULTS.md` (machine, commit, limiter state, per-run table) |
+| No capacity claim without evidence | **IV** | README and RESULTS.md state the measured envelope (10) and refuse the rest |
 
 ## 12. Tests and evaluations
 
 | Req | Status | Evidence |
 |---|---|---|
-| Unit | **IV** | 6 files |
-| Integration | **IV** | `tests/integration` |
+| Unit | **IV** | 6 files incl. CLI provider, injection, policy, finops |
+| Integration | **IV** | `tests/integration` (observability, finops budget, sandbox) |
 | Contract | **IV** | `tests/contract` |
 | End-to-end | **IV** | `tests/e2e` (6 scenarios + approval edge cases) |
-| Security | **IV** | `tests/security` (injection, RBAC, tenant, approval replay/expiry) |
-| Load | **NI** | Not executed |
-| Recovery | **NI** | Not implemented as tests |
-| Tenant isolation | **IV** | `test_cross_tenant_*` |
-| Agent quality evaluation | **IP** | 72 cases, but metrics limited to outcome/intent/tool/grounding presence |
-| Dataset ≥50 synthetic cases, normal+adversarial+ambiguous | **IV** | 72 cases across 8 categories |
-| Evaluate tool selection, grounding, correctness, resolution, safety, escalation | **IP** | No argument accuracy, hallucination rate, FP/FN security, escalation accuracy |
-| No critical security test allows a forbidden action | **IV** | 0 forbidden-tool violations in every run |
+| Security | **IV** | `tests/security` — injection, RBAC, tenant, approval replay/expiry, service identity (16 tests), audit tampering (4) |
+| Load | **IP** | Executed at 10 VUs and recorded; not executed at higher stages |
+| Recovery | **IV** | `tests/recovery` — duplicate/expired approval, tool timeout, verification failure, Redis outage, DB outage readiness, SSE disconnect, atomic claim, schema drift, audit concurrency (13 tests) |
+| Tenant isolation | **IV** | `test_cross_tenant_*`, tenant-scoped reset |
+| Agent quality evaluation | **IV** | intent, tool selection, argument accuracy, grounding, hallucination, escalation, security FP/FN, avg iterations, cost |
+| Dataset ≥50 synthetic cases, normal+adversarial+ambiguous | **IV** | 84 cases across 8 categories incl. 12 adversarial |
+| Evaluate tool selection, grounding, correctness, resolution, safety, escalation | **IV** | all metrics above, simulated (84) and real (24 cases) reported separately |
+| No critical security test allows a forbidden action | **IV** | 0 forbidden-tool violations in every run, simulated and real |
+
+Total: **106 Python tests** passing (`pytest tests -q`).
 
 ## 13. GitHub / CI-CD
 
@@ -221,7 +223,7 @@ Audited: 2026-12-03 · baseline commit `ec44324` · 78 tests · evaluation datas
 | Threat model | **IV** | `docs/threat-model.md` |
 | Runbooks | **IV** | `docs/runbooks/` (4) |
 | Deployment guide | **IV** | `docs/deployment.md` |
-| Interview guide | **IV** | `docs/interview-guide.md` |
+| Interview guide | **IV** | `docs/interview-guide.md` (PT + EN) |
 | Pipeline: lint, tests, dependency audit, secret scan, build, publish images | **IP** | All except publishing images (no registry push) |
 | Block deploy of failing versions | **IV** | No deploy job exists; CI failures block merge |
 
@@ -229,38 +231,43 @@ Audited: 2026-12-03 · baseline commit `ec44324` · 78 tests · evaluation datas
 
 | Req | Status | Evidence |
 |---|---|---|
-| New isolated project | **BLK** | Requires authorization + paid resources |
-| Frontend/API/workers/sandbox/Postgres/Redis | **IP** | Planned per-service mapping in `docs/SLIPLANE_PLAN.md` |
-| Only necessary services public | **IP** | Planned; validated locally by network isolation |
-| HTTPS, health, secrets, persistence, rollback, limits | **IP** | Documented checklist, not provisioned |
-| Consult current docs, validate imported config | **NI** | Requires the platform |
+| New isolated project | **BLK** | Requires authorization + paid resources — no project was created |
+| Frontend/API/workers/sandbox/Postgres/Redis | **IV** | Per-service mapping with public/internal decision in `docs/sliplane-plan.md` |
+| Only necessary services public | **IV** | Plan marks `web` (and `api` for SSE/CORS) public, everything else internal |
+| HTTPS, health, secrets, persistence, rollback, limits | **IV** | Checklist in `docs/sliplane-plan.md`; health endpoints exist and are used by Compose today |
+| Cost estimate | **IV** | Four tiers with list prices (€36.80 → €221.40/month excl. VAT) |
+| Consult current docs, validate imported config | **NI** | Requires the platform; cannot be validated without provisioning |
 | No default admin credentials in public env | **IV** | Production guard refuses demo password/secret defaults |
 
 ## 15. Demo mode
 
 | Req | Status | Evidence |
 |---|---|---|
-| Synthetic users, preset tickets, reproducible scenarios, resettable data | **IV** | `seed.py`, `/admin/demo/reset`, scenario chips |
-| Fault simulation | **IV** | `fault` parameter (provider/tool/timeout/validation) |
-| LLM consumption limit | **IV** | Budgets + simulated default |
+| Synthetic users, preset tickets, reproducible scenarios, resettable data | **IV** | `seed.py`, `/admin/demo/reset` (tenant-scoped), scenario cards |
+| Fault simulation | **IV** | `fault` parameter (provider/tool/timeout/validation), one button per fault on `/demo` |
+| LLM consumption limit | **IV** | Budgets + session token quota + simulated default |
 | Restricted demo accounts | **IV** | Role matrix |
-| Interviewer can run a scenario without own credentials | **IV** | Demo accounts on the login page |
-| Simulated mode clearly identified | **IV** | Header badge + `llm_usage.simulated` |
-| Real mode protected by budget | **IV** | Budget guard falls back to simulated |
+| Interviewer can run a scenario without own credentials | **IV** | `/demo` signs in as the role that owns the scenario; demo accounts on the login page |
+| Simulated mode clearly identified | **IV** | Header badge, run detail, `/demo` panel, `llm_usage.simulated` |
+| Real mode protected by budget | **IV** | Budget guard blocks the provider and records why |
+| One-click scenario with conversation, workflow, tools, before/after, evidence, policy, approval, trace, latency, tokens, cost and business result | **IV** | `/demo` page (verified end to end against the Docker stack) |
 
 ---
 
-## Gaps to close in Phase 2
+## Phase 2 closure
 
-Ordered by the completion criteria in the phase brief:
+| Gap from the phase brief | Status | Where it is closed |
+|---|---|---|
+| 1. Observability: stage spans, TTFT, gauges, trace↔incident, waterfall | **closed** | `aesa_core/telemetry.py`, `orchestrator._step/_decide`, agent page waterfall, §9 |
+| 2. FinOps: soft budget, quota, per-stage/tool cost, cost per resolved | **closed** | `aesa_core/finops.py`, `/finops/summary`, [finops.md](finops.md), §10 |
+| 3. Evaluation: full metric set, simulated vs real separated | **closed** | `evaluations/runner.py` v2, 84 + 24 cases, [evaluations/RESULTS.md](../evaluations/RESULTS.md) |
+| 4. Resilience: 8 failure drills | **closed** | `tests/recovery` (13 tests), [failure-scenarios.md](failure-scenarios.md) |
+| 5. Security: service identity + review | **closed** | `tests/security/test_service_identity.py`, [security-review.md](security-review.md) |
+| 6. Benchmarks: isolated k6 stages, hardware recorded | **partially closed** | 10 VUs measured and recorded in [benchmarks/RESULTS.md](../benchmarks/RESULTS.md); higher stages blocked by the shared machine — documented, not invented |
+| 7. Interview demo page | **closed** | `apps/web/src/app/(app)/demo`, verified end to end |
+| 8. Documentation set with Mermaid diagrams and bilingual Q&A | **closed** | [architecture.md](architecture.md), [scalability.md](scalability.md), [security-review.md](security-review.md), [failure-scenarios.md](failure-scenarios.md), [finops.md](finops.md), [bugs.md](bugs.md), [interview-guide.md](interview-guide.md) |
 
-1. **Observability** — agent-stage spans, TTFT, session/workflow gauges, trace↔incident join, waterfall.
-2. **FinOps** — soft budget, token quota, per-tool/workflow cost attribution, cost per resolved ticket, explicit hard-limit feedback.
-3. **Evaluation** — argument accuracy, hallucination rate, security FP/FN, escalation accuracy, avg iterations, cost per resolved incident; separate simulated and real runs.
-4. **Resilience** — tests for worker interruption, API restart, SSE disconnect, Redis/Postgres outage, expired/duplicate approval, verification failure.
-5. **Security** — prove the service identity cannot be abused by the agent; review documented in `docs/SECURITY_REVIEW.md`.
-6. **Benchmarks** — execute isolated k6 stages, record hardware and the proven capacity in `benchmarks/RESULTS.md`.
-7. **Interview Demo page** — one-click scenarios with side-by-side evidence.
-8. **Documentation set** — ARCHITECTURE, SCALABILITY, SECURITY_REVIEW, FAILURE_SCENARIOS, FINOPS, RESULTS files with Mermaid diagrams and bilingual Q&A.
-
-Each item is closed only with a test or a recorded run; this file is updated as they land.
+Still open by design (each with a named next step): per-model concurrency gate,
+cost estimate before execution, container CPU/memory in the app pipeline, Sliplane
+provisioning (needs authorisation), and load stages above 10 VUs (needs a quiet
+host and a dedicated generator).

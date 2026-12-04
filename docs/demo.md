@@ -17,6 +17,26 @@ Password for every account: `demo-only-ChangeMe1` (override with `AESA_DEMO_PASS
 | `admin@acme.example` | admin | acme | demo reset, everything |
 | `zoe.silva@globex.example` | employee | globex | tenant isolation |
 
+## The `/demo` page (fastest path)
+
+`/demo` runs each scenario with one click. It signs in as the role that owns the
+scenario, executes the flow, and renders everything in one screen:
+
+| Panel | What it proves |
+|---|---|
+| Outcome / latency / tokens / policy | what happened, how fast, how expensive, and which rule fired |
+| Conversation | the exact user prompt and the final answer |
+| Workflow | the real node order and per-node latency |
+| Tools | every call, its risk, and the raw result (before/after values) |
+| Evidence | post-action verification checks with pass/fail |
+| Approval | the pending decision, with **Aprovar e continuar** (signs in as the approver — the requester cannot approve) |
+| Business result | resolution text, incident ref, iterations, simulated vs real label |
+
+Scenario F exposes one button per fault (`timeout`, `tool`, `validation`,
+`provider`), so the recovery path can be triggered live. **Resetar demo** clears the
+tenant's runs/sessions/incidents and re-mirrors the seed tickets — it never touches
+another tenant.
+
 ## Six scenarios, in order
 
 **A — VPN (knowledge, no mutation).** As João: "Não consigo conectar na VPN, aparece certificado

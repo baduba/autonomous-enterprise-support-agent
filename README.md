@@ -20,7 +20,10 @@ policy says so. Built as a portfolio-grade reference implementation, not a chatb
 | SSE execution timeline (state, agent, tools, policy, latency, cost, trace) | `apps/web/src/app/(app)/agent`, `services/api/aesa_api/routes/runs.py` |
 | OpenTelemetry traces, Prometheus metrics, provisioned Grafana dashboards | `observability/` |
 | FinOps: model routing, budgets, cache, circuit breaker, real vs projected cost | `services/agent/aesa_agent/providers/router.py` |
-| Tests and a 72-case evaluation dataset, k6 benchmark scripts | `tests/`, `evaluations/`, `benchmarks/` |
+| Tests, 84-case evaluation dataset (simulated + real, kept apart) | `tests/`, `evaluations/` |
+| One-click interview demo (conversation, workflow, tools, policy, evidence, approval, cost) | `apps/web/src/app/(app)/demo` |
+| k6 load scripts, measured capacity and documented bottlenecks | `benchmarks/`, [docs/scalability.md](docs/scalability.md) |
+| Bug log: what broke under load and the invariant that fixed it | [docs/bugs.md](docs/bugs.md) |
 
 ## Quick start
 
@@ -69,19 +72,29 @@ These are measured in this repository, reproducible with `make test` and `make e
 
 | Check | Result | How to reproduce |
 |---|---|---|
-| Python test suite | 72 passing (unit, integration, contract, e2e, security) | `make test` |
-| Agent evaluation dataset | 72/72 cases, 0 forbidden-tool violations | `make eval` |
-| Scenario A–F end to end | passing in tests and against the Docker stack | `make test` / `make up` |
-| Audit chain integrity | verified, tamper detected | `GET /api/v1/audit/verify` |
-| Load / capacity numbers | **not measured yet** — see [benchmarks/RESULTS.md](benchmarks/RESULTS.md) | `make bench-mock` |
+| Python test suite | **106 passing** (unit, integration, contract, e2e, security, recovery) | `pytest tests -q` |
+| Agent evaluation, simulated provider | **84/84 cases**, 0 forbidden-tool violations | `make eval` |
+| Agent evaluation, real LLM (out-of-sample) | **24 cases measured**, results in [evaluations/RESULTS.md](evaluations/RESULTS.md) | `python -m evaluations.runner --mode real` |
+| Scenario A–F end to end | passing in tests, in the Docker stack and on the `/demo` page | `pytest tests/e2e` / `make up` |
+| Audit chain integrity | verified; tampering, deletion and reorder detected | `GET /api/v1/audit/verify` |
+| Load capacity (measured) | **10 concurrent sessions, ~2.4 workflows/s, p95 33 ms, 0 errors** | [benchmarks/RESULTS.md](benchmarks/RESULTS.md) |
+| Failure/recovery drills | 13 tests covering duplicate and expired approvals, tool timeout, Redis and DB outages, SSE disconnect, atomic claim | `pytest tests/recovery` |
 
-Evaluation report: [evaluations/report.json](evaluations/report.json).
+Evaluation reports: [evaluations/report-simulated.json](evaluations/report-simulated.json),
+[evaluations/report-real-adversarial.json](evaluations/report-real-adversarial.json),
+[evaluations/report-real-sample12.json](evaluations/report-real-sample12.json).
+
+Simulated and real results are **never averaged**: the simulated provider is a
+deterministic test double, the real one is a console LLM. The comparison and the
+overfitting caveat are in [evaluations/RESULTS.md](evaluations/RESULTS.md).
 
 ## Honesty rules
 
 - Every metric shown in the UI is either labelled **real** (collected by this app),
   **synthetic** (seed data) or **projection** (documented assumption).
 - No benchmark number is published without a reproducible script and recorded setup.
+- The 4,000-concurrent-session target from the brief is **not** claimed: the measured
+  envelope is 10, and the path beyond it is documented, not simulated.
 - The simulated LLM is always labelled. Real providers are opt-in and budget-capped.
 
 ## Repository layout
@@ -98,7 +111,7 @@ observability             Prometheus rules, Grafana dashboard, OTel collector, T
 tests                     unit · integration · contract · e2e · security
 evaluations               72-case dataset, runner and last report
 benchmarks                k6 scripts, results log (no fabricated numbers)
-docs                      architecture, ADRs, threat model, runbooks, demo, interview
+docs                      architecture, ADRs, threat model, security review, bugs, runbooks, demo, interview
 infrastructure            Dockerfiles and Sliplane notes
 ```
 

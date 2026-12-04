@@ -4,6 +4,7 @@ import {
   Activity,
   Bot,
   Gauge,
+  Presentation,
   LayoutDashboard,
   Loader2,
   LogOut,
@@ -26,6 +27,7 @@ import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 const NAV = [
+  { href: "/demo", key: "nav.demo", icon: Presentation },
   { href: "/ops", key: "nav.ops", icon: LayoutDashboard },
   { href: "/agent", key: "nav.agent", icon: Bot },
   { href: "/incidents", key: "nav.incidents", icon: Siren },

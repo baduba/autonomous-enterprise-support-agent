@@ -8,18 +8,80 @@
 
 ## Context
 
+```mermaid
+flowchart LR
+  subgraph client[Client]
+    B[Browser]
+  end
+  subgraph edge[Edge]
+    W["web (Next.js 16)"]
+  end
+  subgraph core[Core platform]
+    A["api (FastAPI)"]
+    K["worker (run consumer)"]
+    O["orchestrator (LangGraph)"]
+  end
+  subgraph state[State]
+    PG[(Postgres)]
+    RD[(Redis)]
+  end
+  subgraph ext[Simulated enterprise systems]
+    SB["sandbox: identity, desk, monitoring, infra, KB, assets"]
+  end
+  subgraph llm[Model providers]
+    SIM[simulated]
+    CLI["cli console (real)"]
+    LIT[litellm / hosted]
+  end
+
+  B -- HTTPS --> W
+  B -- "SSE /api/v1/runs/{id}/events" --> A
+  W -- REST --> A
+  A -- enqueue --> RD
+  K -- claim --> RD
+  A --> O
+  K --> O
+  O --> PG
+  O --> RD
+  O -- "tenant + service token" --> SB
+  O -- router --> SIM
+  O --> CLI
+  O --> LIT
 ```
-Browser ──HTTPS──> web (Next.js)
-   │                   │
-   └──SSE──────────────┴──> api (FastAPI)
-                                │
-                    ┌───────────┼────────────┬──────────────┐
-                    ▼           ▼            ▼              ▼
-              orchestrator  policy      retrieval      finops
-              (LangGraph)   engine      (hybrid+ACL)   (budget/cost)
-                    │
-                    ├──> sandbox APIs (identity, desk, monitoring, infra, KB, assets)
-                    └──> LLM router ──> simulated | litellm | cli console
+
+`AESA_RUN_DISPATCH=inline` executes the workflow inside the API process (default for
+local demo); `queue` moves it to the worker, which is the multi-replica path.
+
+## Request lifecycle
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as User (browser)
+  participant API as api
+  participant DB as Postgres
+  participant OR as orchestrator
+  participant SB as sandbox
+  participant LLM as provider
+
+  U->>API: POST /sessions/{id}/messages
+  API->>DB: persist message + run (queued)
+  API-->>U: 202 {run_id}
+  API->>OR: start_run (inline) or worker claims (queue)
+  OR->>LLM: classify / decide (with tool schemas)
+  LLM-->>OR: intent + tool + args
+  OR->>OR: policy.evaluate (deterministic)
+  alt needs approval
+    OR->>DB: approval(pending), run=awaiting_approval
+    OR-->>U: SSE event approval.required
+    U->>API: POST /approvals/{id}/decision (guarded UPDATE)
+    API->>OR: resume_run
+  end
+  OR->>SB: tool call (idempotency key)
+  SB-->>OR: result
+  OR->>SB: re-read state (verification)
+  OR->>DB: resolve + audit chain append
+  OR-->>U: SSE step.completed / run.completed
 ```
 
 ## Services
@@ -74,13 +136,43 @@ Design notes:
 - Evidence sufficiency: top score below threshold ⇒ the agent says it lacks evidence
   instead of inventing an answer.
 
+## Approval pause and resume
+
+```mermaid
+stateDiagram-v2
+  [*] --> running: message accepted
+  running --> awaiting_approval: policy = require_approval
+  awaiting_approval --> running: decision approved (guarded UPDATE wins once)
+  awaiting_approval --> escalated: decision rejected
+  awaiting_approval --> escalated: approval expired before the decision
+  awaiting_approval --> awaiting_approval: second concurrent decision (409)
+  running --> awaiting_user: agent needs information
+  running --> completed: verification passed
+  running --> escalated: verification failed twice
+  running --> blocked: policy deny / injection
+  running --> failed: workflow error (recorded with a reason)
+  completed --> [*]
+  escalated --> [*]
+  blocked --> [*]
+  failed --> [*]
+```
+
+Only the request that flips the approval from `pending` to a final state resumes the
+run: the route performs a guarded `UPDATE ... WHERE status='pending'` and returns 409 to
+the loser, so a double click cannot execute a mutation twice.
+
 ## Scaling model
 
 - APIs async, state externalised in Postgres/Redis, event bus per run.
-- Backpressure: bounded queues, per-principal rate limiting, concurrency limits per model.
-- Streaming: SSE with `Last-Event-ID` replay, so a reconnect resumes without gaps.
-- The 4,000 session target is documented as a goal; see `benchmarks/` for how it is measured
-  and `benchmarks/RESULTS.md` for what has actually been measured (nothing yet).
+- Backpressure: bounded queues, per-principal rate limiting (120 req/min default),
+  concurrency limits per model, `AESA_WORKER_CONCURRENCY` per worker.
+- Streaming: SSE with `Last-Event-ID` replay (500-event ring buffer per run); the socket
+  closes on paused runs so an approval wait does not burn a connection.
+- Schema evolution: additive reconciliation on boot (`aesa_core.schema`), so an upgraded
+  image repairs an older database instead of failing at the first insert.
+- The 4,000 session target is a goal; `benchmarks/RESULTS.md` records what has actually
+  been measured (10 concurrent sessions proven) and `docs/scalability.md` derives what
+  must change before the target is reachable.
 
 ## Known limitations
 

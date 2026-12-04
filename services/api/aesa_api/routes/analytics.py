@@ -525,20 +525,22 @@ async def ops_runtime(
         unavailable["workers"] = "sem Redis: leases de worker não são visíveis entre processos"
     else:
         try:
-            owners: set[str] = set()
+            instances = 0
+            async for _key in redis.scan_iter(match="aesa:worker:*", count=200):
+                instances += 1
+            active = 0
             async for key in redis.scan_iter(match="aesa:lease:*", count=200):
-                value = await redis.get(key)
-                if value:
-                    owners.add(value.split(":", 1)[0])
+                if await redis.get(key):
+                    active += 1
         except Exception:  # noqa: BLE001 - métrica nunca derruba o painel
-            owners = set()
-            unavailable["workers"] = "falha ao ler leases no Redis"
+            instances = 0
+            active = 0
+            unavailable["workers"] = "falha ao ler heartbeat/leases no Redis"
         else:
-            active = len(owners)
-            capacity = active * settings.worker_concurrency
+            capacity = instances * settings.worker_concurrency
             workers.update(
                 {
-                    "instances": active,
+                    "instances": instances,
                     "active_runs": active,
                     "capacity": capacity,
                     "utilization": round(active / capacity, 3) if capacity else None,
@@ -588,13 +590,20 @@ async def ops_runtime(
             "worker": (
                 "unknown"
                 if workers["instances"] is None
-                else ("up" if workers["instances"] > 0 or counts["queued"] == 0 else "idle")
+                else (
+                    "up"
+                    if workers["instances"] > 0
+                    else ("idle" if counts["queued"] == 0 else "down")
+                )
             ),
         },
         "sources": {
             "queue": "SELECT count(*) FROM workflow_runs por status (este tenant)",
             "queue_wait": "started_at - queued_at das últimas 200 execuções",
-            "workers": "chaves aesa:lease:* no Redis (dono do lease)",
+            "workers": (
+                "aesa:worker:* (heartbeat de 90s por processo) e "
+                "aesa:lease:* (execuções ativas)"
+            ),
             "dlq": "aesa:dlq no Redis, filtrada por tenant",
             "circuits": "estado em memória do router desta réplica",
             "recovered_runs_total": "aesa:stats:recovered_runs (incrementado pelo worker)",

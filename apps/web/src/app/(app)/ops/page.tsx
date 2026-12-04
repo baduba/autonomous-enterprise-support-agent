@@ -14,7 +14,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Empty } from "@/components/ui/empty";
 import { Select } from "@/components/ui/select";
 import { Table, TBody, TD, TH, THead, TR } from "@/components/ui/table";
-import { api, type DashboardSummary, type SessionSummary } from "@/lib/api";
+import { api, type DashboardSummary, type OpsRuntime, type SessionSummary } from "@/lib/api";
 import { can, useAuth } from "@/lib/auth";
 import { useI18n } from "@/lib/i18n";
 import { formatMoney, formatMs, formatNumber, formatPercent, formatRelative } from "@/lib/format";
@@ -26,6 +26,7 @@ export default function OpsPage() {
   const [hours, setHours] = useState("24");
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [runtime, setRuntime] = useState<OpsRuntime | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -36,11 +37,14 @@ export default function OpsPage() {
     }
     setLoading(true);
     try {
-      const [metrics, sessionsPage] = await Promise.all([
+      const [metrics, sessionsPage, runtimeState] = await Promise.all([
         api.dashboard(Number(hours)),
         api.sessions(),
+        // Runtime pode falhar por permissão ou Redis ausente sem derrubar o painel.
+        api.opsRuntime().catch(() => null),
       ]);
       setSummary(metrics);
+      setRuntime(runtimeState);
       setSessions(sessionsPage.items.slice(0, 8));
       setError(null);
     } catch (cause) {
@@ -237,6 +241,124 @@ export default function OpsPage() {
           </CardContent>
         </Card>
       </div>
+
+      <Card>
+        <CardHeader className="pb-2">
+          <CardTitle className="text-sm">Estado operacional em tempo real</CardTitle>
+          <CardDescription>
+            Fonte de cada número está declarada. Quando o dado não existe, aparece como
+            indisponível em vez de zero.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="grid gap-3 md:grid-cols-4">
+            <MetricCard
+              label="Workers ativos"
+              value={runtime?.workers.instances ?? "—"}
+              hint={
+                runtime?.workers.instances == null
+                  ? (runtime?.unavailable.workers ?? "sem dados")
+                  : `${runtime.workers.concurrency_per_process} slots por worker`
+              }
+            />
+            <MetricCard
+              label="Capacidade de execução"
+              value={runtime?.workers.capacity ?? "—"}
+              hint={
+                runtime?.workers.utilization != null
+                  ? `utilização ${formatPercent(runtime.workers.utilization, locale)}`
+                  : "slots simultâneos"
+              }
+            />
+            <MetricCard
+              label="Fila"
+              value={runtime?.queue.queued ?? "—"}
+              hint={`limite ${runtime?.queue.max_depth ?? "—"} · em execução ${runtime?.queue.running ?? "—"}`}
+            />
+            <MetricCard
+              label="Espera na fila (p95)"
+              value={
+                runtime?.queue.wait.p95_seconds != null
+                  ? `${runtime.queue.wait.p95_seconds.toFixed(2)} s`
+                  : "—"
+              }
+              hint={
+                runtime?.queue.wait.samples
+                  ? `${runtime.queue.wait.samples} amostras`
+                  : (runtime?.unavailable.queue_wait ?? "sem amostras")
+              }
+            />
+            <MetricCard
+              label="Dead-letter queue"
+              value={runtime?.dlq.depth ?? "—"}
+              hint={runtime?.unavailable.dlq ?? "itens aguardando intervenção"}
+            />
+            <MetricCard
+              label="Workflows recuperados"
+              value={runtime?.recovered_runs_total ?? "—"}
+              hint={runtime?.unavailable.recovered_runs ?? "após queda de worker"}
+            />
+            <MetricCard
+              label="Circuit breakers abertos"
+              value={
+                runtime
+                  ? Object.values(runtime.circuits).filter((item) => item.open).length
+                  : "—"
+              }
+              hint={
+                runtime && Object.keys(runtime.circuits).length
+                  ? Object.keys(runtime.circuits).join(", ")
+                  : "nenhum provedor monitorado"
+              }
+            />
+            <MetricCard
+              label="Aprovações aguardando"
+              value={runtime?.queue.awaiting_approval ?? "—"}
+              hint="runs parados em aprovação humana"
+            />
+          </div>
+
+          {runtime ? (
+            <div className="space-y-3">
+              <div className="flex flex-wrap gap-2">
+                {Object.entries(runtime.components).map(([name, state]) => (
+                  <Badge key={name} variant={state === "up" ? "success" : state === "disabled" ? "neutral" : "warning"}>
+                    {name}: {state}
+                  </Badge>
+                ))}
+              </div>
+              {Object.keys(runtime.unavailable).length ? (
+                <div className="rounded-md border border-warning/40 bg-warning/5 p-3 text-[11px] text-warning">
+                  <p className="font-medium">Indicadores indisponíveis nesta execução</p>
+                  <ul className="mt-1 list-inside list-disc space-y-0.5">
+                    {Object.entries(runtime.unavailable).map(([key, reason]) => (
+                      <li key={key}>
+                        <code>{key}</code>: {reason}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+              <Table>
+                <THead>
+                  <TR>
+                    <TH>Indicador</TH>
+                    <TH>Fonte</TH>
+                  </TR>
+                </THead>
+                <TBody>
+                  {Object.entries(runtime.sources).map(([key, source]) => (
+                    <TR key={key}>
+                      <TD className="text-xs font-medium">{key}</TD>
+                      <TD className="text-[11px] text-muted-foreground">{source}</TD>
+                    </TR>
+                  ))}
+                </TBody>
+              </Table>
+            </div>
+          ) : null}
+        </CardContent>
+      </Card>
     </div>
   );
 }

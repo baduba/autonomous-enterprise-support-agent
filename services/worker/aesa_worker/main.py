@@ -162,6 +162,22 @@ async def _observe_queue_wait(settings, db: Database, run_id: str, started: floa
         return
 
 
+async def _heartbeat(settings) -> None:
+    """Marca este processo de worker como vivo por 90 s."""
+    if not settings.redis_url:
+        return
+    with contextlib.suppress(Exception):
+        import redis.asyncio as aioredis
+
+        client = aioredis.from_url(settings.redis_url, decode_responses=True)
+        try:
+            await client.set(
+                f"aesa:worker:{settings.worker_id}", str(int(time.time())), ex=90
+            )
+        finally:
+            await client.aclose()
+
+
 async def _bump_shared_counter(key: str, amount: int) -> None:
     settings = get_settings()
     if not settings.redis_url:
@@ -250,6 +266,9 @@ async def main() -> None:
             if time.monotonic() - last_sweep > settings.stale_run_sweep_seconds:
                 await recover_stale_runs(settings, db, dispatcher=orchestrator)
                 last_sweep = time.monotonic()
+            # Heartbeat: a API só enxerga outros processos por chave compartilhada.
+            # Sem isso, "workers disponíveis" ficaria sempre zero entre execuções.
+            await _heartbeat(settings)
             processed = await consume_once(settings, db, orchestrator)
             if settings.run_dispatch != "queue":
                 await asyncio.sleep(15)

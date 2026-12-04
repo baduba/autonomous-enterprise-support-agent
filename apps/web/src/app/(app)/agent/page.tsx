@@ -19,10 +19,11 @@ import {
   type RunDetail,
   type RunStep,
   type Scenario,
+  type StageUsage,
   type SessionSummary,
 } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
-import { formatMs, formatRelative } from "@/lib/format";
+import { formatMoney, formatMs, formatNumber, formatRelative } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useRunStream } from "@/lib/sse";
 import { cn } from "@/lib/utils";
@@ -50,6 +51,7 @@ export default function AgentPage() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [runId, setRunId] = useState<string | null>(null);
   const [detail, setDetail] = useState<RunDetail | null>(null);
+  const [selectedNode, setSelectedNode] = useState<string | null>(null);
   const [scenarios, setScenarios] = useState<Scenario[]>([]);
   const [draft, setDraft] = useState("");
   const [fault, setFault] = useState("");
@@ -524,6 +526,19 @@ export default function AgentPage() {
             </Card>
           ) : null}
 
+          {detail && selectedNode ? (
+            <NodeInspector
+              step={detail.steps.find((item) => item.node === selectedNode)}
+              usage={
+                detail.usage_by_stage?.[
+                  detail.stage_of_node?.[selectedNode] ?? ""
+                ] ?? null
+              }
+              traceId={detail.run.trace_id}
+              model={detail.run.state?.model as string | undefined}
+            />
+          ) : null}
+
           <Card>
             <CardHeader>
               <CardTitle>{t("agent.timeline")}</CardTitle>
@@ -537,7 +552,12 @@ export default function AgentPage() {
                   <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
                     Waterfall
                   </p>
-                  <Waterfall steps={detail.steps} runStarted={detail.run.started_at} />
+                  <Waterfall
+                    steps={detail.steps}
+                    runStarted={detail.run.started_at}
+                    onSelect={setSelectedNode}
+                    selected={selectedNode}
+                  />
                 </div>
               ) : null}
               {timeline.length === 0 ? (
@@ -579,7 +599,93 @@ export default function AgentPage() {
   );
 }
 
-function Waterfall({ steps, runStarted }: { steps: RunStep[]; runStarted: string }) {
+function NodeInspector({
+  step,
+  usage,
+  traceId,
+  model,
+}: {
+  step?: RunStep;
+  usage: StageUsage | null;
+  traceId: string | null;
+  model?: string;
+}) {
+  if (!step) return null;
+  const detail = step.detail ?? {};
+  const policy = (detail.policy ?? {}) as Record<string, unknown>;
+  const tools = (detail.tools ?? detail.tool ?? null) as unknown;
+  const sanitized = JSON.stringify(detail).slice(0, 1200);
+  const rows: { label: string; value: string; tone?: "real" | "sim" }[] = [
+    { label: "Nó", value: step.node },
+    { label: "Agente", value: step.agent },
+    { label: "Status", value: step.status },
+    { label: "Responsabilidade", value: step.summary || "—" },
+    { label: "Duração", value: formatMs(step.latency_ms) },
+    {
+      label: "Modelo",
+      value: usage?.model ?? model ?? "não registrado",
+      tone: usage?.model?.includes("simulated") ? "sim" : "real",
+    },
+    {
+      label: "Tokens",
+      value: usage ? `${formatNumber(usage.tokens, "pt-BR")} (${formatNumber(usage.prompt_tokens, "pt-BR")} in / ${formatNumber(usage.completion_tokens, "pt-BR")} out)` : "—",
+    },
+    { label: "Custo", value: usage ? formatMoney(usage.cost_usd, "pt-BR") : "—" },
+    {
+      label: "Política",
+      value: policy.decision ? `${policy.decision} (${policy.risk ?? "-"})` : "—",
+    },
+    { label: "Ferramentas", value: tools ? JSON.stringify(tools).slice(0, 160) : "nenhuma neste nó" },
+    { label: "Trace ID", value: traceId ?? "—" },
+  ];
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <CardTitle className="text-sm">Nó selecionado: {step.node}</CardTitle>
+        <CardDescription>
+          Entrada e saída sanitizadas (sem prompt, sem raciocínio interno). Valores em
+          {" "}
+          <span className="font-medium">simulado</span> quando o provider é simulado.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        <div className="grid gap-2 md:grid-cols-2">
+          {rows.map((row) => (
+            <div key={row.label} className="flex items-baseline justify-between gap-2 rounded-md border border-border px-2 py-1">
+              <span className="text-[11px] text-muted-foreground">{row.label}</span>
+              <span className="text-right text-[11px] font-medium">
+                {row.value}
+                {row.tone === "sim" ? (
+                  <Badge variant="warning" className="ml-1">simulado</Badge>
+                ) : null}
+              </span>
+            </div>
+          ))}
+        </div>
+        <div>
+          <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+            Detalhe sanitizado
+          </p>
+          <pre className="max-h-40 overflow-auto rounded-md border border-border bg-muted/40 p-2 text-[10px] leading-relaxed">
+{sanitized}
+          </pre>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function Waterfall({
+  steps,
+  runStarted,
+  onSelect,
+  selected,
+}: {
+  steps: RunStep[];
+  runStarted: string;
+  onSelect?: (node: string) => void;
+  selected?: string | null;
+}) {
   if (steps.length === 0) return null;
   const start = new Date(runStarted).getTime();
   const spans = steps.map((step) => {
@@ -593,7 +699,13 @@ function Waterfall({ steps, runStarted }: { steps: RunStep[]; runStarted: string
   return (
     <ol className="space-y-1">
       {spans.map((item, index) => (
-        <li key={`${item.node}-${index}`} className="flex items-center gap-2 text-[10px]">
+        <li
+          key={`${item.node}-${index}`}
+          onClick={() => onSelect?.(item.node)}
+          className={`flex items-center gap-2 rounded px-1 text-[10px] ${
+            onSelect ? "cursor-pointer hover:bg-accent/60" : ""
+          } ${selected === item.node ? "bg-accent" : ""}`}
+        >
           <span className="w-32 shrink-0 truncate text-muted-foreground">
             {item.node.replaceAll("_", " ")}
           </span>

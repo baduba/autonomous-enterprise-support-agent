@@ -61,6 +61,39 @@ export interface ToolCall {
   finished_at: string | null;
 }
 
+export interface StageUsage {
+  calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  tokens: number;
+  cost_usd: number;
+  model: string;
+}
+
+export interface OpsRuntime {
+  queue: {
+    queued: number;
+    running: number;
+    awaiting_approval: number;
+    wait: { samples: number; p50_seconds: number | null; p95_seconds: number | null };
+    max_depth: number;
+  };
+  runs_by_status: Record<string, number>;
+  workers: {
+    concurrency_per_process: number;
+    instances: number | null;
+    active_runs: number | null;
+    capacity: number | null;
+    utilization: number | null;
+  };
+  dlq: { depth: number; items: DlqItem[] };
+  circuits: Record<string, { open: boolean; failures: number }>;
+  recovered_runs_total: number | null;
+  components: Record<string, string>;
+  sources: Record<string, string>;
+  unavailable: Record<string, string>;
+}
+
 export interface RunDetail {
   run: {
     id: string;
@@ -78,6 +111,8 @@ export interface RunDetail {
   steps: RunStep[];
   tool_calls: ToolCall[];
   approvals: Approval[];
+  usage_by_stage?: Record<string, StageUsage>;
+  stage_of_node?: Record<string, string>;
 }
 
 export interface Approval {
@@ -395,6 +430,7 @@ export const api = {
     }),
   failureClear: () =>
     apiFetch<{ ok: boolean; current: FaultState }>("/admin/failures", { method: "DELETE" }),
+  opsRuntime: () => apiFetch<OpsRuntime>("/ops/runtime"),
   dlq: () => apiFetch<{ total: number; items: DlqItem[] }>("/admin/dlq"),
   dlqReprocess: (runId: string) =>
     apiFetch<{ ok: boolean; run_id: string; dispatched: boolean }>(

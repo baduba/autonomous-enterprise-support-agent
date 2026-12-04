@@ -3,6 +3,7 @@
 import {
   Activity,
   Bot,
+  FlaskConical,
   Gauge,
   Presentation,
   LayoutDashboard,
@@ -36,6 +37,7 @@ const NAV = [
   { href: "/governance", key: "nav.governance", icon: ShieldCheck },
   { href: "/admin", key: "nav.admin", icon: SlidersHorizontal },
   { href: "/impact", key: "nav.impact", icon: TrendingUp },
+  { href: "/failure-lab", key: "nav.failureLab", icon: FlaskConical },
   { href: "/observability", key: "nav.observability", icon: Activity },
   { href: "/tools", key: "nav.tools", icon: Wrench },
 ] as const;

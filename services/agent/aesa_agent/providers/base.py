@@ -54,6 +54,8 @@ class DecisionContext:
     policy_notes: list[str] = field(default_factory=list)
     history: list[dict[str, str]] = field(default_factory=list)
     locale: str = "pt-BR"
+    # Kill switch: False reproduces the pre-optimization prompt exactly.
+    optimise: bool = True
 
 
 class LLMProvider(Protocol):

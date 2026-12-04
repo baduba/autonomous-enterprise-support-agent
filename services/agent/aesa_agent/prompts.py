@@ -5,6 +5,8 @@ from typing import Any
 
 from .providers.base import DecisionContext
 
+# Versão explícita: mudar o prompt invalida o cache de classificação sem depender
+# de o processo reiniciar.
 SYSTEM_PROMPT = """You are the reasoning layer of AESA, an enterprise support agent.
 You never decide security: a deterministic policy engine validates every action.
 Rules you must follow:
@@ -58,7 +60,33 @@ STAGE_INSTRUCTIONS = {
 }
 
 
+PROMPT_VERSION = "2026-12-04.1"
+
+
 def build_messages(context: DecisionContext) -> list[dict[str, str]]:
+    if not context.optimise:
+        # Caminho de linha de base (kill switch): reproduz exatamente o formato
+        # anterior às otimizações, para que qualquer comparação antes/depois seja
+        # feita no mesmo código.
+        legacy: dict[str, Any] = {
+            "stage": context.stage,
+            "user_message": context.user_message,
+            "actor_role": context.role,
+            "locale": context.locale,
+            "intent_hint": context.intent_hint,
+            "severity_hint": context.severity_hint,
+            "allowed_tools": context.allowed_tools,
+            "tool_schemas": context.tool_schemas,
+            "evidence": context.evidence[:6],
+            "observations": context.observations[-6:],
+            "policy_notes": [*context.policy_notes, *context.locale_notes],
+            "history": context.history[-6:],
+        }
+        return [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(legacy, ensure_ascii=False, default=str)},
+        ]
+
     payload: dict[str, Any] = {
         "stage": context.stage,
         "user_message": context.user_message,

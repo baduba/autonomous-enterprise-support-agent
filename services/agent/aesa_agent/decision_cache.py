@@ -39,14 +39,31 @@ class DecisionCache:
         self.misses = 0
 
     @staticmethod
-    def key(tenant_id: str, stage: str, text: str) -> str:
-        digest = hashlib.sha256(_normalise(text).encode()).hexdigest()[:32]
+    def key(tenant_id: str, stage: str, text: str, **dimensions: str) -> str:
+        """Chave com todas as dimensões que mudam a decisão.
+
+        Só a mensagem não basta: a mesma frase produz decisões diferentes por papel
+        (o que é permitido), por idioma (a resposta), por modelo/versão de prompt
+        (o comportamento) e por tenant (isolamento). Qualquer dimensão omitida aqui
+        vira reuso indevido.
+        """
+        material = "|".join(
+            [
+                tenant_id,
+                stage,
+                _normalise(text),
+                *(f"{name}={dimensions.get(name, '')}" for name in sorted(dimensions)),
+            ]
+        )
+        digest = hashlib.sha256(material.encode()).hexdigest()[:32]
         return f"{tenant_id}:{stage}:{digest}"
 
-    def get(self, tenant_id: str, stage: str, text: str) -> dict[str, Any] | None:
+    def get(
+        self, tenant_id: str, stage: str, text: str, **dimensions: str
+    ) -> dict[str, Any] | None:
         if stage not in CACHEABLE_STAGES:
             return None
-        cache_key = self.key(tenant_id, stage, text)
+        cache_key = self.key(tenant_id, stage, text, **dimensions)
         entry = self._entries.get(cache_key)
         if entry is None:
             self.misses += 1
@@ -60,10 +77,12 @@ class DecisionCache:
         self.hits += 1
         return payload
 
-    def put(self, tenant_id: str, stage: str, text: str, payload: dict[str, Any]) -> None:
+    def put(
+        self, tenant_id: str, stage: str, text: str, payload: dict[str, Any], **dimensions: str
+    ) -> None:
         if stage not in CACHEABLE_STAGES:
             return
-        cache_key = self.key(tenant_id, stage, text)
+        cache_key = self.key(tenant_id, stage, text, **dimensions)
         self._entries[cache_key] = (time.monotonic(), payload)
         self._entries.move_to_end(cache_key)
         while len(self._entries) > self.max_entries:

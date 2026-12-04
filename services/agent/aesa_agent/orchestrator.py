@@ -63,7 +63,7 @@ from .decision_cache import DecisionCache
 from .policy.engine import PolicyEngine
 from .policy.injection import detect_injection
 from .policy.registry import TOOL_SPECS, tools_for_role
-from .prompts import build_prompt_text
+from .prompts import PROMPT_VERSION, build_prompt_text
 from .providers.base import DecisionContext, LLMReply, Usage
 from .providers.router import LLMRouter, RouteResult
 from .rag.retriever import retrieve
@@ -277,10 +277,18 @@ class AgentOrchestrator:
             },
         ) as active:
             cache_key_text = context.user_message
+            cache_dimensions = {
+                "role": context.role,
+                "locale": context.locale,
+                "model": self.settings.llm_mode,
+                "prompt": PROMPT_VERSION,
+            }
             cached_decision = (
                 None
                 if budget_exceeded or not self._optimize_prompts
-                else self.cache.get(str(state.get("tenant_id")), context.stage, cache_key_text)
+                else self.cache.get(
+                    str(state.get("tenant_id")), context.stage, cache_key_text, **cache_dimensions
+                )
             )
             if cached_decision is not None:
                 cached_reply = LLMReply(
@@ -395,12 +403,20 @@ class AgentOrchestrator:
                 }
             )
         await self._record_usage(session, state, reply, context.stage)
-        if self._optimize_prompts and not budget_exceeded and not reply.usage.cached:
+        # Never cache a degraded answer: a fallback to the simulated provider must
+        # not become the "decision" for a real request that later succeeds.
+        if (
+            self._optimize_prompts
+            and not budget_exceeded
+            and not reply.usage.cached
+            and not route.degraded
+        ):
             self.cache.put(
                 str(state.get("tenant_id")),
                 context.stage,
                 context.user_message,
                 reply.decision.model_dump(),
+                **cache_dimensions,
             )
         return route
 
@@ -623,8 +639,11 @@ class AgentOrchestrator:
                     user_message=current["user_message"],
                     role=user.role,
                     locale=user.locale,
+                    optimise=self._optimize_prompts,
                     allowed_tools=allowed if not self._optimize_prompts else None,
-                    tool_schemas=tool_schemas(allowed) if not self._optimize_prompts else None,
+                    tool_schemas=(
+                        tool_schemas(allowed, compact=False) if not self._optimize_prompts else None
+                    ),
                     history=current.get("history", []),
                 )
                 route = await self._decide(
@@ -776,12 +795,13 @@ class AgentOrchestrator:
                         user_message=current["user_message"],
                         role=user.role,
                         locale=user.locale,
+                        optimise=self._optimize_prompts,
                         intent_hint=current.get("intent"),
                         severity_hint=current.get("severity"),
                         evidence=current.get("evidence", []),
                         observations=observations,
                         allowed_tools=read_tools,
-                        tool_schemas=tool_schemas(read_tools),
+                        tool_schemas=tool_schemas(read_tools, compact=self._optimize_prompts),
                         history=current.get("history", []),
                     )
                     route = await self._decide(current, context, session)
@@ -888,13 +908,14 @@ class AgentOrchestrator:
                 schemas = (
                     schemas_for_intent(current.get("intent"), role_tools)
                     if self._optimize_prompts
-                    else tool_schemas(role_tools)
+                    else tool_schemas(role_tools, compact=False)
                 )
                 context = DecisionContext(
                     stage="plan",
                     user_message=current["user_message"],
                     role=user.role,
                     locale=user.locale,
+                    optimise=self._optimize_prompts,
                     intent_hint=current.get("intent"),
                     severity_hint=current.get("severity"),
                     evidence=current.get("evidence", []),
@@ -928,6 +949,7 @@ class AgentOrchestrator:
                             user_message=current["user_message"],
                             role=user.role,
                             locale=user.locale,
+                            optimise=self._optimize_prompts,
                             intent_hint=current.get("intent"),
                             severity_hint=current.get("severity"),
                             evidence=current.get("evidence", []),

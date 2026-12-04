@@ -535,7 +535,7 @@ def _compact_field(spec: dict[str, Any]) -> dict[str, Any]:
     return {key: spec[key] for key in _KEEP_FIELDS if key in spec}
 
 
-def tool_schemas(names: list[str]) -> dict[str, dict[str, Any]]:
+def tool_schemas(names: list[str], *, compact: bool = True) -> dict[str, dict[str, Any]]:
     """JSON schemas for the tools a caller may use (fed to the model)."""
     schemas: dict[str, dict[str, Any]] = {}
     for name in names:
@@ -547,7 +547,8 @@ def tool_schemas(names: list[str]) -> dict[str, dict[str, Any]]:
             "description": TOOL_SPECS[name].description,
             "risk": TOOL_SPECS[name].risk.value,
             "parameters": {
-                field: _compact_field(spec) for field, spec in schema.get("properties", {}).items()
+                field: (_compact_field(spec) if compact else spec)
+                for field, spec in schema.get("properties", {}).items()
             },
             "required": schema.get("required", []),
         }

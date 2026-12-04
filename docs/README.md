@@ -4,6 +4,7 @@
 |---|---|
 | [architecture.md](architecture.md) | Como os serviços se encaixam, o workflow de 12 estados, a máquina de estados da aprovação, modelo de escala e limitações |
 | [observabilidade.md](observabilidade.md) | Os quatro dashboards, por que worker e sandbox têm endpoint próprio e como achar o gargalo |
+| [fase-5.md](fase-5.md) | **Fase 5**: Operations Center, inspetor de nós, Failure Lab, revisão de governança e matriz final |
 | [fase-4.md](fase-4.md) | **Fase 4**: auditoria do deploy público no Cloud Run, governança de IA, Business Impact e rastreabilidade |
 | [architecture-options.md](architecture-options.md) | Arquiteturas A/B/C/D comparadas (PoC, Cloud Run com serviços externos, K8s, Sliplane) |
 | [fase-3-status.md](fase-3-status.md) | **Matriz de rastreabilidade final da fase 3**: requisito → implementação → arquivo → teste → evidência → limitação, com 5 classificações |
@@ -22,6 +23,7 @@
 | [deployment.md](deployment.md) | Docker Compose, Sliplane e checklist de produção |
 | [threat-model.md](threat-model.md) | Ameaças mapeadas para controles e para os testes que provam |
 | [interview-guide.md](interview-guide.md) | Roteiro de 15 minutos e perguntas/respostas (PT + EN) |
+| [interview/perguntas-tecnicas-50.md](interview/perguntas-tecnicas-50.md) | 50+ perguntas de entrevista com resposta curta, aprofundamento, código, erros comuns e alternativas |
 | [interview/](interview/README.md) | Material de entrevista: tecnologia por tecnologia, perguntas ancoradas no código, demos de 5/15/30 min e resumo executivo em inglês |
 | [REQUIREMENTS_TRACEABILITY.md](REQUIREMENTS_TRACEABILITY.md) | Requisito → status → evidência, com os gaps declarados |
 | [adr/](adr) | Por que as decisões principais foram tomadas |

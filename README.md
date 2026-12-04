@@ -1,120 +1,152 @@
 # AESA — Autonomous Enterprise Support Agent
 
-Autonomous T0/T1/T2 enterprise support: an agent that investigates, acts on sandbox
-corporate systems, verifies the outcome and escalates when the evidence or the
-policy says so. Built as a portfolio-grade reference implementation, not a chatbot demo.
+Agente de suporte corporativo autônomo (T0/T1/T2) que **investiga, age, verifica o
+resultado e escala** quando a evidência ou a política exigem. Construído como
+implementação de referência para portfólio — não é um chatbot com prompt bonito.
 
-> All data is synthetic. Nothing in this repository touches real infrastructure.
+> Todos os dados são sintéticos. Nada neste repositório toca infraestrutura real.
 
-## What this repository demonstrates
+## Demonstração publicada
 
-| Capability | Where |
+| Superfície | URL |
 |---|---|
-| Deterministic policy engine (LLM is never the security authority) | `services/agent/aesa_agent/policy` |
-| 12-state agent workflow with checkpoints and resume | `services/agent/aesa_agent/workflow` |
-| 16 tools over simulated corporate APIs with real state changes | `services/agent/aesa_agent/tools`, `services/sandbox` |
-| Hybrid RAG with per-document ACL and evidence sufficiency checks | `services/agent/aesa_agent/rag` |
-| Human-in-the-loop approvals bound to action + target + expiry | `services/api/aesa_api/routes/approvals.py` |
-| Append-only hash-chained audit trail with tamper detection | `services/core/aesa_core/audit.py` |
-| Multi-tenant isolation and RBAC enforced on every tool | `services/core/aesa_core/security.py` |
-| SSE execution timeline (state, agent, tools, policy, latency, cost, trace) | `apps/web/src/app/(app)/agent`, `services/api/aesa_api/routes/runs.py` |
-| OpenTelemetry traces, Prometheus metrics, provisioned Grafana dashboards | `observability/` |
-| FinOps: roteamento, orçamentos, cache, circuit breaker, custo real vs projetado; auditoria de tokens por etapa | `services/agent/aesa_agent/providers/router.py`, [docs/auditoria-de-tokens.md](docs/auditoria-de-tokens.md) |
-| 108 testes + dataset de 84 casos (simulado e real separados) + harness documentado | `tests/`, `evaluations/`, [docs/harness.md](docs/harness.md) |
-| Demo de entrevista em um clique (conversa, workflow, ferramentas, política, evidência, aprovação, custo) | `apps/web/src/app/(app)/demo` |
-| Scripts k6, capacidade medida e gargalos documentados | `benchmarks/`, [docs/scalability.md](docs/scalability.md) |
-| Catálogo de bugs (27) e aprendizados: o que quebrou e o invariante que corrigiu | [docs/bugs.md](docs/bugs.md), [docs/aprendizados-e-boas-praticas.md](docs/aprendizados-e-boas-praticas.md) |
+| Aplicação | https://aesa-web-bawtkysf7q-ue.a.run.app |
+| Portão de acesso | https://aesa-web-bawtkysf7q-ue.a.run.app/portao |
 
-## Quick start
+A demo fica atrás de um portão de credencial (HTTP form + cookie assinado). A
+credencial é entregue junto com o convite e **não** está neste repositório. Depois
+do portão, a tela de login lista as contas sintéticas de demonstração
+(senha pública, dados sintéticos) para o entrevistador escolher o perfil:
+employee, support_agent, sre, approver, auditor e admin, em dois tenants.
+
+Ambiente publicado: Cloud Run `us-east1` — **PoC de demonstração**, com estado
+efêmero e provider de LLM simulado. Não é arquitetura de produção
+([docs/architecture-options.md](docs/architecture-options.md)).
+
+## Arquitetura atual
+
+```
+Navegador
+   │  cookie de portão (HMAC, 12h)
+   ▼
+Next.js (Cloud Run) ── BFF /api/proxy ──► API (Cloud Run, mesmo container)
+   │  6 páginas + portão                       │  header X-AESA-Gate
+   │                                           ├─ worker (fila Postgres)
+   ▼                                           ├─ sandbox (APIs corporativas simuladas)
+SSE (timeline, replay Last-Event-ID)            ├─ PostgreSQL 17 (efêmero)
+                                                └─ Redis 7 (orçamento, TPM, leases, DLQ)
+```
+
+- **Local (compose)**: 10 containers, Redis e Postgres reais, coordenação
+  distribuída de verdade entre réplicas.
+- **Publicado (PoC)**: dois serviços Cloud Run; Postgres/Redis dentro do container da
+  API, porque Cloud Run só roteia HTTP e não tem volume persistente.
+- **Produção recomendada**: Cloud Run + Cloud SQL + Memorystore + Secret Manager
+  (US$ 90–170/mês estimado) ou GKE Autopilot acima de 10 réplicas.
+
+Detalhes: [docs/architecture.md](docs/architecture.md),
+[docs/fase-4.md](docs/fase-4.md), [docs/capacity-4000.md](docs/capacity-4000.md).
+
+## Funcionalidades
+
+| Capacidade | Onde |
+|---|---|
+| Motor de política determinístico (o LLM nunca é a autoridade de segurança) | `services/agent/aesa_agent/policy` |
+| Workflow com estado persistido, checkpoint e retomada | `services/agent/aesa_agent/workflow` |
+| 16 ferramentas sobre APIs corporativas simuladas, com mutação real de estado | `services/agent/aesa_agent/tools`, `services/sandbox` |
+| RAG híbrido com ACL por documento e checagem de suficiência | `services/agent/aesa_agent/rag` |
+| Aprovação humana vinculada a ação + alvo + expiração | `services/api/aesa_api/routes/approvals.py` |
+| Auditoria encadeada por hash, com verificação de integridade | `services/core/aesa_core/audit.py` |
+| Isolamento multi-tenant e RBAC em cada ferramenta | `services/core/aesa_core/security.py` |
+| Timeline SSE com replay, trace, latência, tokens e custo por nó | `apps/web/src/app/(app)/agent` |
+| Governança de IA: orçamento dia/mês, RPM, TPM, tokens/chamadas por workflow, concorrência, bloqueio, modelo desabilitado, kill switch | `services/api/aesa_api/routes/governance.py`, `apps/web/src/app/(app)/admin` |
+| Operations Center com runtime real (workers, fila, DLQ, breakers, componentes) e fonte declarada | `apps/web/src/app/(app)/ops`, `GET /ops/runtime` |
+| Failure Lab isolado por tenant (timeout, rate limit, indisponível, inválido, lento, orçamento, fila) | `apps/web/src/app/(app)/failure-lab`, `aesa_core/faults.py` |
+| Business Impact com premissas ajustáveis e cenários rotulados | `apps/web/src/app/(app)/impact` |
+| Observabilidade: Prometheus, Grafana (3 dashboards), OTel + Tempo | `observability/` |
+| Coordenação distribuída: orçamento atômico, TPM, leases com fencing, DLQ | `services/core/aesa_core/distributed.py` |
+| Recuperação sem duplicar mutação (intenção persistida + idempotência) | `orchestrator.execute_tool`, `tests/recovery/` |
+
+## Resultados efetivamente medidos
+
+| Medida | Valor | Tipo |
+|---|---|---|
+| Casos de avaliação preservados | **84/84** | medido |
+| Redução de caracteres de prompt | **−54,2%** | medido |
+| Redução de chamadas ao LLM | **−26,5%** | medido |
+| Vazão com 2 workers vs 1 | **+27%** (run p95 −37%) | medido |
+| Carga suportada em teste | **50 VUs**, 0% erro, p95 46 ms | medido |
+| Reserva de orçamento entre réplicas | 10 tentativas de 0,1 contra teto 0,5 → **5 aprovadas** | medido |
+| Mutação duplicada com worker morto entre mutação e confirmação | **0** (`restart_count` delta 1) | medido |
+| Cold start no Cloud Run | ~20 s | medido |
+| Economia em dólares | **não declarada** | requer provider pago |
+
+**Não há suporte comprovado a 4.000 sessões.** O que existe é estudo de capacidade
+com cada extrapolação rotulada em [docs/capacity-4000.md](docs/capacity-4000.md).
+
+## Testes
+
+- **188 testes** automatizados passando, **10 ignorados** (integração com Redis e
+  PostgreSQL reais roda só com `AESA_TEST_REDIS_URL` / `AESA_TEST_POSTGRES_URL`).
+- Inclui: 10 testes de integração contra Redis/Postgres reais, suíte de recuperação
+  (incluindo falha entre mutação e confirmação) e suíte de segurança adversarial.
+- Harness de avaliação: 84 casos, simulado e real separados.
 
 ```bash
-cp .env.example .env   # set AESA_JWT_SECRET / AESA_SANDBOX_SERVICE_TOKEN (any random string works locally)
-make install           # uv venv + python deps + npm ci
-make up                # postgres, redis, sandbox, api, worker, web
+make test           # suíte completa
+ruff check services tests && npx tsc --noEmit   # lint e tipos
+```
+
+## Como rodar local
+
+```bash
+cp .env.example .env    # defina AESA_JWT_SECRET e AESA_SANDBOX_SERVICE_TOKEN
+make install            # uv venv + deps python + npm ci
+make up                 # postgres, redis, sandbox, api, worker, web
 open http://localhost:3000
 ```
 
-`make up` seeds demo users, synthetic corporate data and the knowledge base on first start.
-For observability add `make up-observability` (Grafana on :3001).
+Observabilidade: `make up-observability` (Grafana em :3001).
 
-Without Docker (three terminals, API on :8080, sandbox on :8081):
+## Limitações conhecidas
 
-```bash
-make dev-sandbox
-make dev-api-only
-make dev-web
-```
+1. **Provider simulado** na demo pública: qualidade medida em LLM real cobre 24 casos
+   via console, não 84.
+2. **Estado efêmero** no Cloud Run: cada deploy zera histórico, auditoria e orçamento.
+3. **Coordenação distribuída nominal** na PoC (um processo de cada); a coordenação
+   real é validada nos testes de integração e no ambiente local.
+4. **TPM** implementado por modelo/provedor com reserva e teto global; sem validação
+   contra o TPM real de um provedor pago.
+5. **Redis com `allkeys-lru`** na PoC pode expulsar chaves de controle sob pressão de
+   memória (risco documentado; recomendação: `noeviction`).
+6. `/metrics` e `/readyz` da API são públicos.
+7. Benchmarks acima de 50 VUs e 4.000 SSE não executados (exigem autorização).
 
-Ports are remappable when something already occupies 3000/8080 — set `AESA_API_PORT`,
-`AESA_WEB_PORT`, `AESA_PUBLIC_API_URL` and `AESA_CORS_ORIGINS` together; see
-[docs/deployment.md](docs/deployment.md#port-collisions).
+## Documentação
 
-Demo credentials are printed by `make seed` and documented in [docs/demo.md](docs/demo.md).
+| Documento | O que responde |
+|---|---|
+| [docs/README.md](docs/README.md) | índice completo |
+| [docs/fase-5.md](docs/fase-5.md) | matriz final de requisitos, evidências e riscos |
+| [docs/bugs.md](docs/bugs.md) | catálogo de bugs: sintoma → causa → correção → teste |
+| [docs/capacity-4000.md](docs/capacity-4000.md) | estudo de capacidade com rótulos de evidência |
+| [docs/architecture-options.md](docs/architecture-options.md) | arquitetura recomendada e comparação A/B/C/D |
+| [docs/interview/perguntas-tecnicas-50.md](docs/interview/perguntas-tecnicas-50.md) | 50+ perguntas de entrevista ancoradas no código |
+| [docs/interview/demos.md](docs/interview/demos.md) | roteiros de demonstração de 5, 15 e 30 minutos |
+| [docs/observabilidade.md](docs/observabilidade.md) | dashboards e diagnóstico de gargalo |
+| [docs/resilience-drill.md](docs/resilience-drill.md) | 8 cenários de falha executados com containers reais |
 
-## Architecture
-
-```
-Browser ──SSE──> API (FastAPI) ──> Orchestrator (LangGraph)
-                    │                    │
-                    │                    ├──> Policy engine (deterministic)
-                    │                    ├──> LLM router (simulated | litellm | cli)
-                    │                    ├──> Tool layer ──> Sandbox APIs
-                    │                    └──> Retrieval (hybrid, ACL-aware)
-                    └──> Postgres (state, audit, finops) + Redis (events, cache)
-```
-
-See [docs/architecture.md](docs/architecture.md) for the full picture and
-[docs/adr](docs/adr) for the decision records.
-
-## What has actually been verified
-
-These are measured in this repository, reproducible with `make test` and `make eval`:
-
-| Check | Result | How to reproduce |
-|---|---|---|
-| Python test suite | **108 passing** (unit, integration, contract, e2e, security, recovery) | `pytest tests -q` |
-| Agent evaluation, simulated provider | **84/84 cases**, 0 forbidden-tool violations | `make eval` |
-| Agent evaluation, real LLM | **24 cases: 23 passed, 0 forbidden executions, 1 tool-selection miss** — [evaluations/RESULTS.md](evaluations/RESULTS.md) | `python -m evaluations.runner --mode real` |
-| Scenario A–F end to end | passing in tests, in the Docker stack and on the `/demo` page | `pytest tests/e2e` / `make up` |
-| Audit chain integrity | verified; tampering, deletion and reorder detected | `GET /api/v1/audit/verify` |
-| Load capacity (measured) | **10 concurrent sessions, ~2.4 workflows/s, p95 33 ms, 0 errors** | [benchmarks/RESULTS.md](benchmarks/RESULTS.md) |
-| Failure/recovery drills | 13 tests covering duplicate and expired approvals, tool timeout, Redis and DB outages, SSE disconnect, atomic claim | `pytest tests/recovery` |
-
-Evaluation reports: [evaluations/report-simulated.json](evaluations/report-simulated.json),
-[evaluations/report-real-adversarial.json](evaluations/report-real-adversarial.json),
-[evaluations/report-real-sample12.json](evaluations/report-real-sample12.json).
-
-Simulated and real results are **never averaged**: the simulated provider is a
-deterministic test double, the real one is a console LLM. The comparison and the
-overfitting caveat are in [evaluations/RESULTS.md](evaluations/RESULTS.md).
-
-## Honesty rules
-
-- Every metric shown in the UI is either labelled **real** (collected by this app),
-  **synthetic** (seed data) or **projection** (documented assumption).
-- No benchmark number is published without a reproducible script and recorded setup.
-- The 4,000-concurrent-session target from the brief is **not** claimed: the measured
-  envelope is 10, and the path beyond it is documented, not simulated.
-- The simulated LLM is always labelled. Real providers are opt-in and budget-capped.
-
-## Repository layout
+## Estrutura
 
 ```
-apps/web                  Next.js 16 UI (PT/EN, dark/light)
-services/api              FastAPI: auth, sessions, SSE, approvals, audit, metrics
-services/agent            Workflow (LangGraph), policy engine, tools, RAG, providers
-services/sandbox          Simulated identity, desk, monitoring, infra, assets, KB
-services/worker           Queue consumer for AESA_RUN_DISPATCH=queue
-services/core             Config, DB, audit chain, security, telemetry, FinOps, search
-packages/contracts        OpenAPI snapshots of both services
-observability             Prometheus rules, Grafana dashboard, OTel collector, Tempo
-tests                     unit · integration · contract · e2e · security
-evaluations               72-case dataset, runner and last report
-benchmarks                k6 scripts, results log (no fabricated numbers)
-docs                      architecture, ADRs, threat model, security review, bugs, runbooks, demo, interview
-infrastructure            Dockerfiles and Sliplane notes
+services/api       FastAPI: sessões, runs (SSE), aprovações, governança, analytics
+services/agent     orquestrador LangGraph, política, RAG, providers, ferramentas
+services/worker    consumidor da fila com heartbeat, lease e recuperação
+services/sandbox   APIs corporativas simuladas (identidade, infra, service desk)
+services/core      modelos, auditoria, segurança, telemetria, coordenação distribuída
+packages/contracts OpenAPI e tipos compartilhados
+apps/web           Next.js: portão, login, demo, agent, ops, governança, impact, failure lab
+evaluations        harness e relatórios (simulado vs real)
+benchmarks         k6, resultados medidos e capacidade
+observability      Prometheus, Grafana, OTel Collector, Tempo
 ```
-
-## License
-
-Apache-2.0.

@@ -11,6 +11,8 @@ import {
   RefreshCw,
   ShieldCheck,
   Siren,
+  SlidersHorizontal,
+  TrendingUp,
   Wrench,
 } from "lucide-react";
 import Link from "next/link";
@@ -32,6 +34,8 @@ const NAV = [
   { href: "/agent", key: "nav.agent", icon: Bot },
   { href: "/incidents", key: "nav.incidents", icon: Siren },
   { href: "/governance", key: "nav.governance", icon: ShieldCheck },
+  { href: "/admin", key: "nav.admin", icon: SlidersHorizontal },
+  { href: "/impact", key: "nav.impact", icon: TrendingUp },
   { href: "/observability", key: "nav.observability", icon: Activity },
   { href: "/tools", key: "nav.tools", icon: Wrench },
 ] as const;

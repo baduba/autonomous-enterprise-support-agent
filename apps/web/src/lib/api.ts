@@ -114,6 +114,63 @@ export interface Incident {
   updated_at: string;
 }
 
+export interface GovernanceUser {
+  user_id: string;
+  email: string;
+  role: string;
+  blocked: boolean;
+  allowed_models: string[];
+  allowed_providers: string[];
+  day_limit_usd: number;
+  month_limit_usd: number;
+  rpm: number | null;
+  tpm: number | null;
+  max_tokens: number | null;
+  max_calls: number | null;
+  max_concurrency: number | null;
+  spent_usd: number;
+  reserved_usd: number;
+  unknown_usd: number;
+  ratio: number;
+}
+
+export interface GovernanceSnapshot {
+  disabled_models: string[];
+  tenant_day_limit_usd: number;
+  tenant_month_limit_usd: number;
+  alert_thresholds: number[];
+  users: GovernanceUser[];
+}
+
+export interface GovernanceUpdate {
+  user_day_usd?: number | null;
+  user_month_usd?: number | null;
+  allowed_models?: string[] | null;
+  allowed_providers?: string[] | null;
+  rpm?: number | null;
+  tpm?: number | null;
+  max_tokens?: number | null;
+  max_calls?: number | null;
+  max_concurrency?: number | null;
+  blocked?: boolean | null;
+  reason?: string;
+}
+
+export interface FaultState {
+  active: boolean;
+  mode: string;
+  delay_ms: number;
+  expires_at: number;
+}
+
+export interface DlqItem {
+  run_id: string;
+  tenant_id: string;
+  reason: string;
+  attempts: number;
+  at: string;
+}
+
 export interface DashboardSummary {
   window_hours: number;
   sessions_total: number;
@@ -307,6 +364,43 @@ export const api = {
   policies: () => apiFetch<PolicyRule[]>("/policies"),
   tools: () => apiFetch<{ role: string; tools: ToolInfo[]; risks: Record<string, string> }>("/tools/catalog"),
   resetDemo: () => apiFetch<{ reset: boolean }>("/admin/demo/reset", { method: "POST" }),
+  governance: () => apiFetch<GovernanceSnapshot>("/admin/governance"),
+  governanceUpdate: (userId: string, payload: GovernanceUpdate) =>
+    apiFetch<{ ok: boolean; user_id: string; effective: Record<string, unknown> }>(
+      `/admin/governance/users/${userId}`,
+      { method: "PUT", body: JSON.stringify(payload) },
+    ),
+  governanceToggleModel: (model: string, disabled: boolean) =>
+    apiFetch<{ ok: boolean; disabled_models: string[] }>("/admin/governance/models", {
+      method: "PUT",
+      body: JSON.stringify({ model, disabled }),
+    }),
+  governanceInference: (enabled: boolean) =>
+    apiFetch<{ ok: boolean; inference_enabled: boolean }>(
+      `/admin/governance/inference?enabled=${enabled}`,
+      { method: "POST" },
+    ),
+  governanceState: () =>
+    apiFetch<{ inference_enabled: boolean; circuit_breakers: Record<string, { open: boolean; failures: number }> }>(
+      "/admin/governance/state",
+    ),
+  failures: () =>
+    apiFetch<{ modes: { mode: string; description: string }[]; current: FaultState }>(
+      "/admin/failures",
+    ),
+  failureActivate: (mode: string, delayMs = 0, ttlSeconds = 300) =>
+    apiFetch<{ ok: boolean; current: FaultState }>("/admin/failures", {
+      method: "POST",
+      body: JSON.stringify({ mode, delay_ms: delayMs, ttl_seconds: ttlSeconds }),
+    }),
+  failureClear: () =>
+    apiFetch<{ ok: boolean; current: FaultState }>("/admin/failures", { method: "DELETE" }),
+  dlq: () => apiFetch<{ total: number; items: DlqItem[] }>("/admin/dlq"),
+  dlqReprocess: (runId: string) =>
+    apiFetch<{ ok: boolean; run_id: string; dispatched: boolean }>(
+      `/admin/dlq/${runId}/reprocess`,
+      { method: "POST" },
+    ),
 };
 
 export interface AuditItem {

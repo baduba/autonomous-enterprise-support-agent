@@ -34,13 +34,16 @@ from aesa_core.telemetry import (
     ACTIVE_RUNS,
     AGENT_LATENCY,
     AGENT_RUNS,
+    CONCURRENT_SESSIONS,
     LLM_COST,
     LLM_REQUESTS,
     LLM_TOKENS,
     PENDING_APPROVALS,
     POLICY_DECISIONS,
     TOOL_CALLS,
+    TTFT,
     current_trace_id,
+    span,
 )
 from aesa_core.timeutil import ensure_utc
 from sqlalchemy import func, select
@@ -142,6 +145,7 @@ class AgentOrchestrator:
             search_index=self.search_index,
             emit=lambda t, d: self._emit(run.id, t, d),
             system_sandbox=system,
+            trace_id=run.trace_id,
         )
 
     def _sandbox(self, run: WorkflowRun, user: User) -> SandboxClient:
@@ -166,6 +170,43 @@ class AgentOrchestrator:
             self._seq[run_id] = int(current)
         self._seq[run_id] += 1
         return self._seq[run_id]
+
+    async def _decide(
+        self,
+        state: AgentState,
+        context: DecisionContext,
+        session: Any,
+        *,
+        budget_exceeded: bool = False,
+    ) -> Any:
+        """Call the router inside a span, then persist the usage of that call."""
+        with span(
+            "llm.decide",
+            **{
+                "aesa.stage": context.stage,
+                "aesa.role": context.role,
+                "aesa.run_id": state.get("run_id"),
+                "aesa.session_id": state.get("session_id"),
+            },
+        ) as active:
+            route = await self.router.decide(context, budget_exceeded=budget_exceeded)
+            reply = route.reply
+            active.set_attributes(
+                {
+                    "aesa.model": reply.usage.model,
+                    "aesa.provider": reply.usage.provider,
+                    "aesa.simulated": reply.usage.simulated,
+                    "aesa.cached": reply.usage.cached,
+                    "aesa.prompt_tokens": reply.usage.prompt_tokens,
+                    "aesa.completion_tokens": reply.usage.completion_tokens,
+                    "aesa.cost_usd": reply.usage.cost_usd,
+                    "aesa.degraded": route.degraded,
+                    "aesa.intent": reply.decision.intent.value,
+                    "aesa.action_tool": reply.decision.action_tool,
+                }
+            )
+        await self._record_usage(session, state, reply, context.stage)
+        return route
 
     async def _record_usage(self, session: Any, state: AgentState, reply: Any, stage: str) -> None:
         usage = reply.usage
@@ -218,6 +259,7 @@ class AgentOrchestrator:
             agent=agent,
             status="running",
             summary="",
+            started_at=datetime.now(UTC),
         )
         session.add(step)
         await session.commit()
@@ -227,7 +269,18 @@ class AgentOrchestrator:
         summary = ""
         detail: dict[str, Any] = {}
         try:
-            partial, summary, detail = await impl(state)
+            with span(
+                f"agent.{node}",
+                **{
+                    "aesa.run_id": run.id,
+                    "aesa.session_id": run.session_id,
+                    "aesa.tenant_id": run.tenant_id,
+                    "aesa.node": node,
+                    "aesa.agent": agent,
+                    "aesa.trace_id": run.trace_id,
+                },
+            ):
+                partial, summary, detail = await impl(state)
         except WorkflowAbort as exc:
             status = "blocked"
             summary = str(exc)
@@ -245,6 +298,9 @@ class AgentOrchestrator:
             if step is None:  # pragma: no cover - defensive
                 raise
         latency_ms = int((time.perf_counter() - started) * 1000)
+        if seq == 1:
+            run_started = self._started.get(run.id) or started
+            TTFT.observe(max(0.0, time.perf_counter() - run_started))
         step.status = status
         step.summary = truncate(summary, 600)
         step.detail = detail
@@ -359,10 +415,12 @@ class AgentOrchestrator:
                     allowed_tools=tools_for_role(user.role),
                     history=current.get("history", []),
                 )
-                route = await self.router.decide(
-                    context, budget_exceeded=budget["exceeded"] or force_failure
+                route = await self._decide(
+                    current,
+                    context,
+                    session,
+                    budget_exceeded=budget["exceeded"] or force_failure,
                 )
-                await self._record_usage(session, current, route.reply, "classify")
                 decision = route.reply.decision
                 if injection.detected:
                     # Instruction-injection patterns outrank the model's own
@@ -489,8 +547,7 @@ class AgentOrchestrator:
                         allowed_tools=read_tools,
                         history=current.get("history", []),
                     )
-                    route = await self.router.decide(context)
-                    await self._record_usage(session, current, route.reply, "investigate")
+                    route = await self._decide(current, context, session)
                     decision = route.reply.decision
                     tool_name = decision.action_tool
                     if not tool_name or tool_name not in read_tools or tool_name in executed:
@@ -576,8 +633,7 @@ class AgentOrchestrator:
                     allowed_tools=tools_for_role(user.role),
                     history=current.get("history", []),
                 )
-                route = await self.router.decide(context)
-                await self._record_usage(session, current, route.reply, "plan")
+                route = await self._decide(current, context, session)
                 decision = route.reply.decision
                 tool_name = decision.action_tool
                 if (current.get("injection") or {}).get("detected"):
@@ -687,9 +743,19 @@ class AgentOrchestrator:
                     user_message=current.get("user_message", ""),
                     cleanup_total_gb=cleanup_gb,
                 )
-                POLICY_DECISIONS.labels(
-                    decision=evaluation.decision, category=evaluation.category
-                ).inc()
+                with span(
+                    "policy.evaluate",
+                    **{
+                        "aesa.tool": tool_name,
+                        "aesa.risk": evaluation.risk.value,
+                        "aesa.decision": evaluation.decision,
+                        "aesa.rules": ",".join(evaluation.rule_ids),
+                        "aesa.run_id": run.id,
+                    },
+                ):
+                    POLICY_DECISIONS.labels(
+                        decision=evaluation.decision, category=evaluation.category
+                    ).inc()
                 await AuditLog(session).append(
                     tenant_id=run.tenant_id,
                     action="policy.evaluated",
@@ -860,34 +926,51 @@ class AgentOrchestrator:
                 )
 
                 tool_ctx = self._tool_context(run, user, session, sandbox)
-                fault = current.get("fault_mode")
-                if fault == "tool" and not current.get("faulted"):
-                    result = ToolResult(
-                        ok=False,
-                        error="simulated tool failure (fault injection)",
-                        error_code="injected_fault",
-                        latency_ms=120,
-                    )
-                elif fault == "timeout":
-
-                    async def _slow_call() -> ToolResult:
-                        await asyncio.sleep(5.0)
-                        return await self.executor.execute(tool_ctx, tool_name, args)
-
-                    try:
-                        result = await asyncio.wait_for(_slow_call(), timeout=3.0)
-                    except TimeoutError:
+                with span(
+                    "tool.execute",
+                    **{
+                        "aesa.tool": tool_name,
+                        "aesa.risk": call.risk,
+                        "aesa.run_id": run.id,
+                        "aesa.session_id": run.session_id,
+                    },
+                ) as tool_span:
+                    fault = current.get("fault_mode")
+                    if fault == "tool" and not current.get("faulted"):
                         result = ToolResult(
                             ok=False,
-                            error="tool call timed out after 3s (fault injection)",
-                            error_code="tool_timeout",
-                            latency_ms=3000,
+                            error="simulated tool failure (fault injection)",
+                            error_code="injected_fault",
+                            latency_ms=120,
                         )
-                else:
-                    # handlers derive the sandbox idempotency key from (run, tool, args)
-                    # themselves, so a retry can never execute the same action twice
-                    result = await self.executor.execute(tool_ctx, tool_name, args)
+                    elif fault == "timeout":
 
+                        async def _slow_call() -> ToolResult:
+                            await asyncio.sleep(5.0)
+                            return await self.executor.execute(tool_ctx, tool_name, args)
+
+                        try:
+                            result = await asyncio.wait_for(_slow_call(), timeout=3.0)
+                        except TimeoutError:
+                            result = ToolResult(
+                                ok=False,
+                                error="tool call timed out after 3s (fault injection)",
+                                error_code="tool_timeout",
+                                latency_ms=3000,
+                            )
+                    else:
+                        # handlers derive the sandbox idempotency key from (run, tool, args)
+                        # themselves, so a retry can never execute the same action twice
+                        result = await self.executor.execute(tool_ctx, tool_name, args)
+
+                    tool_span.set_attributes(
+                        {
+                            "aesa.tool_ok": result.ok,
+                            "aesa.mutated": result.mutated,
+                            "aesa.tool_latency_ms": result.latency_ms,
+                            "aesa.error_code": result.error_code if not result.ok else None,
+                        }
+                    )
                 call.status = "ok" if result.ok else "error"
                 call.result = result.data if result.ok else None
                 call.error = result.error
@@ -1291,6 +1374,22 @@ class AgentOrchestrator:
         finally:
             ACTIVE_RUNS.dec()
             self._started.pop(run_id, None)
+            await self._refresh_session_gauge()
+
+    async def _refresh_session_gauge(self) -> None:
+        """Sessions with a run currently in flight (cheap, bounded query)."""
+        try:
+            async with self.db.session() as session:
+                count = (
+                    await session.execute(
+                        select(func.count(func.distinct(WorkflowRun.session_id))).where(
+                            WorkflowRun.status.in_(["queued", "running", "awaiting_approval"])
+                        )
+                    )
+                ).scalar_one()
+            CONCURRENT_SESSIONS.set(int(count))
+        except Exception:  # noqa: BLE001 - metrics must never break a run
+            return
 
     async def _fail_run(self, session: Any, run: WorkflowRun, user: User, reason: str) -> None:
         run.status = RunStatus.failed.value

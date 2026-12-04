@@ -17,6 +17,7 @@ import {
   type ChatMessage,
   type Me,
   type RunDetail,
+  type RunStep,
   type Scenario,
   type SessionSummary,
 } from "@/lib/api";
@@ -530,7 +531,15 @@ export default function AgentPage() {
                 {timeline.length} eventos · {events.length} recebidos via SSE
               </CardDescription>
             </CardHeader>
-            <CardContent className="max-h-[420px] space-y-2 overflow-y-auto scrollbar-thin">
+            <CardContent className="max-h-[520px] space-y-3 overflow-y-auto scrollbar-thin">
+              {detail && detail.steps.length > 0 ? (
+                <div>
+                  <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                    Waterfall
+                  </p>
+                  <Waterfall steps={detail.steps} runStarted={detail.run.started_at} />
+                </div>
+              ) : null}
               {timeline.length === 0 ? (
                 <Empty label={t("agent.noRun")} />
               ) : (
@@ -567,6 +576,42 @@ export default function AgentPage() {
         </div>
       </div>
     </div>
+  );
+}
+
+function Waterfall({ steps, runStarted }: { steps: RunStep[]; runStarted: string }) {
+  if (steps.length === 0) return null;
+  const start = new Date(runStarted).getTime();
+  const spans = steps.map((step) => {
+    const offset = Math.max(0, new Date(step.started_at).getTime() - start);
+    return { node: step.node, agent: step.agent, offset, duration: Math.max(1, step.latency_ms) };
+  });
+  const total = Math.max(
+    ...spans.map((item) => item.offset + item.duration),
+    1,
+  );
+  return (
+    <ol className="space-y-1">
+      {spans.map((item, index) => (
+        <li key={`${item.node}-${index}`} className="flex items-center gap-2 text-[10px]">
+          <span className="w-32 shrink-0 truncate text-muted-foreground">
+            {item.node.replaceAll("_", " ")}
+          </span>
+          <span className="relative h-3 flex-1 overflow-hidden rounded bg-muted/60">
+            <span
+              className="absolute inset-y-0 rounded bg-primary/70"
+              style={{
+                left: `${(item.offset / total) * 100}%`,
+                width: `${Math.max(1.5, (item.duration / total) * 100)}%`,
+              }}
+            />
+          </span>
+          <span className="w-14 shrink-0 text-right tabular-nums text-muted-foreground">
+            {item.duration} ms
+          </span>
+        </li>
+      ))}
+    </ol>
   );
 }
 

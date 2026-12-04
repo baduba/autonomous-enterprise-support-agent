@@ -25,6 +25,7 @@ class ToolContext:
     sandbox: SandboxClient
     search_index: SearchIndex
     emit: Emit | None = None
+    trace_id: str | None = None
     # Service identity used for platform-owned writes (escalating an incident that
     # the agent itself opened). Never used to perform user-requested mutations.
     system_sandbox: SandboxClient | None = None

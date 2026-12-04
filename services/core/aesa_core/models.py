@@ -118,6 +118,7 @@ class RunStep(Base):
     summary: Mapped[str] = mapped_column(Text, default="")
     detail: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
 
 
@@ -179,6 +180,7 @@ class Incident(Base, TimestampMixin):
     resolution: Mapped[str | None] = mapped_column(Text, nullable=True)
     evidence: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     external_id: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    trace_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
 class AuditEntry(Base):

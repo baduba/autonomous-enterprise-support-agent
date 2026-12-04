@@ -43,6 +43,7 @@ export interface RunStep {
   summary: string;
   latency_ms: number;
   detail: Record<string, unknown>;
+  started_at: string;
   created_at: string;
 }
 
@@ -108,6 +109,7 @@ export interface Incident {
   sla_due_at: string | null;
   resolution: string | null;
   evidence: Record<string, unknown>[];
+  trace_id: string | null;
   created_at: string;
   updated_at: string;
 }

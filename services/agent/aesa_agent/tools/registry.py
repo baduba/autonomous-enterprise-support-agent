@@ -353,6 +353,7 @@ async def create_incident(ctx: ToolContext, args: dict) -> ToolResult:
         assignee=None,
         sla_due_at=datetime.now(UTC) + timedelta(hours=hours),
         external_id=ticket["ref"],
+        trace_id=ctx.trace_id,
     )
     ctx.db.add(incident)
     await ctx.db.commit()

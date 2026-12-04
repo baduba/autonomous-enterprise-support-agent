@@ -10,6 +10,7 @@ from aesa_core.db import Database
 from aesa_core.events import build_event_bus
 from aesa_core.models import WorkflowRun
 from aesa_core.search import build_search_index
+from aesa_core.telemetry import WORKER_ACTIVE
 from sqlalchemy import select, update
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -41,7 +42,11 @@ async def consume_once(settings, db: Database, orchestrator: AgentOrchestrator) 
         run_ids = [row[0] for row in result.all()]
         await session.commit()
     for run_id in run_ids:
-        await orchestrator.start_run(run_id)
+        WORKER_ACTIVE.inc()
+        try:
+            await orchestrator.start_run(run_id)
+        finally:
+            WORKER_ACTIVE.dec()
     return len(run_ids)
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import logging
 import time
@@ -14,7 +15,9 @@ from aesa_core.db import Database
 from aesa_core.events import InMemoryEventBus, build_event_bus
 from aesa_core.search import build_search_index
 from aesa_core.telemetry import (
+    DB_POOL_IN_USE,
     HTTP_LATENCY,
+    QUEUE_DEPTH,
     instrument_fastapi,
     instrument_httpx,
     setup_otel,
@@ -203,9 +206,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"status": "ok" if db_ok else "degraded", "database": db_ok}
 
     @app.get("/metrics")
-    async def metrics():
+    async def metrics(request: Request):
         if not settings.metrics_enabled:
             return Response(status_code=404)
+        # Refreshed at scrape time: cheap and always current.
+        try:
+            DB_POOL_IN_USE.set(request.app.state.db.engine.pool.checkedout())
+        except Exception:  # noqa: BLE001
+            DB_POOL_IN_USE.set(0)
+        redis = request.app.state.redis
+        if redis is not None:
+            with contextlib.suppress(Exception):
+                QUEUE_DEPTH.set(int(await redis.llen("aesa:runs")))
         return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/api/v1/config")

@@ -115,6 +115,7 @@ class StepOut(BaseModel):
     summary: str
     latency_ms: int
     detail: dict[str, Any] = Field(default_factory=dict)
+    started_at: datetime
     created_at: datetime
 
 
@@ -195,6 +196,7 @@ class IncidentOut(BaseModel):
     sla_due_at: datetime | None
     resolution: str | None
     evidence: list[dict[str, Any]] = Field(default_factory=list)
+    trace_id: str | None = None
     created_at: datetime
     updated_at: datetime
 

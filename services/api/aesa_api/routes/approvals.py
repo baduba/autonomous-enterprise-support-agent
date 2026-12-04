@@ -3,9 +3,9 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from aesa_core.models import Approval
-from aesa_core.telemetry import PENDING_APPROVALS
 from aesa_core.schemas import ApprovalDecisionIn, ApprovalOut
 from aesa_core.security import Principal
+from aesa_core.telemetry import PENDING_APPROVALS
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession

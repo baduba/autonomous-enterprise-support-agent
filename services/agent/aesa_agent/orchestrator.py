@@ -1533,9 +1533,7 @@ class AgentOrchestrator:
                         select(Approval)
                         .where(
                             Approval.run_id == run.id,
-                            Approval.status.in_(
-                                ["pending", "approved", "rejected", "expired"]
-                            ),
+                            Approval.status.in_(["pending", "approved", "rejected", "expired"]),
                         )
                         .order_by(Approval.created_at.desc())
                         .limit(1)

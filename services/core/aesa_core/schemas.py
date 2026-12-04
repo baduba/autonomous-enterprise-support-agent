@@ -283,6 +283,12 @@ class FinOpsSummary(BaseModel):
     budget_tenant_usd_month: float
     tenant_spend_usd_month: float
     by_model: list[UsageBucket]
+    by_stage: list[UsageBucket] = Field(default_factory=list)
+    tool_cost: list[dict[str, Any]] = Field(default_factory=list)
+    cost_per_resolved_incident_usd: float = 0.0
+    avg_agent_iterations: float = 0.0
+    soft_alert: bool = False
+    token_quota: int = 0
     projected: dict[str, float] = Field(default_factory=dict)
     assumptions: dict[str, float] = Field(default_factory=dict)
 

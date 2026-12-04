@@ -98,7 +98,16 @@ export default function ObservabilityPage() {
         <MetricCard label="Runs" value={formatNumber(dashboard?.runs_total ?? 0, locale)} hint={`${dashboard?.sessions_active ?? 0} sessões ativas`} />
         <MetricCard label="P95 / P99" value={dashboard ? `${formatMs(dashboard.p95_latency_ms)}` : "—"} hint={dashboard ? `P99 ${formatMs(dashboard.p99_latency_ms)}` : undefined} />
         <MetricCard label="Tokens" value={formatNumber(dashboard?.tokens_total ?? 0, locale)} hint={finops ? `${finops.simulated_requests} simuladas / ${finops.real_requests} reais` : undefined} />
-        <MetricCard label={t("ops.cost")} value={finops ? formatMoney(finops.total_cost_usd, locale) : "—"} hint={finops ? `cache hit ${formatPercent(finops.cache_hit_rate, locale)}` : undefined} />
+        <MetricCard
+          label={t("ops.cost")}
+          value={finops ? formatMoney(finops.total_cost_usd, locale) : "—"}
+          hint={
+            finops
+              ? `cache hit ${formatPercent(finops.cache_hit_rate, locale)} · ${formatMoney(finops.cost_per_resolved_incident_usd, locale)}/resolvido`
+              : undefined
+          }
+          tone={finops?.soft_alert ? "warning" : "default"}
+        />
       </div>
 
       <div className="grid gap-3 lg:grid-cols-3">
@@ -183,6 +192,52 @@ export default function ObservabilityPage() {
                 </TBody>
               </Table>
             )}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>Custo por etapa e por ferramenta</CardTitle>
+            <CardDescription>
+              Atribuição a partir do uso real de tokens (não é medição direta do provedor).
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <BarList
+              data={(finops?.by_stage ?? []).map((stage) => ({
+                label: stage.key,
+                value: Math.round(stage.cost_usd * 1_000_000) / 1_000_000,
+              }))}
+              unit="USD"
+            />
+            {finops && finops.tool_cost.length > 0 ? (
+              <Table>
+                <THead>
+                  <TR>
+                    <TH>{t("common.tool")}</TH>
+                    <TH className="text-right">Runs</TH>
+                    <TH className="text-right">USD/run</TH>
+                  </TR>
+                </THead>
+                <TBody>
+                  {finops.tool_cost.map((row) => (
+                    <TR key={row.tool}>
+                      <TD className="text-[11px]">{row.tool}</TD>
+                      <TD className="text-right text-[11px] tabular-nums">{row.runs}</TD>
+                      <TD className="text-right text-[11px] tabular-nums">
+                        {formatMoney(row.cost_per_run_usd, locale)}
+                      </TD>
+                    </TR>
+                  ))}
+                </TBody>
+              </Table>
+            ) : (
+              <Empty label={t("common.empty")} />
+            )}
+            <p className="text-[10px] text-muted-foreground">
+              Iterações médias por resolução: {finops?.avg_agent_iterations ?? "—"} · quota de
+              tokens por sessão: {finops?.token_quota ?? "—"}
+            </p>
           </CardContent>
         </Card>
 

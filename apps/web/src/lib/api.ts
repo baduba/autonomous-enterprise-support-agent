@@ -153,6 +153,18 @@ export interface FinOpsSummary {
   budget_tenant_usd_month: number;
   tenant_spend_usd_month: number;
   by_model: { key: string; requests: number; prompt_tokens: number; completion_tokens: number; cost_usd: number }[];
+  by_stage: { key: string; requests: number; prompt_tokens: number; completion_tokens: number; cost_usd: number }[];
+  tool_cost: {
+    tool: string;
+    runs: number;
+    cost_usd: number;
+    cost_per_run_usd: number;
+    basis: string;
+  }[];
+  cost_per_resolved_incident_usd: number;
+  avg_agent_iterations: number;
+  soft_alert: boolean;
+  token_quota: number;
   projected: Record<string, number>;
   assumptions: Record<string, number>;
 }

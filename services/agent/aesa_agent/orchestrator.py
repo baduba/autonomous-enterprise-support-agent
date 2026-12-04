@@ -34,6 +34,7 @@ from aesa_core.telemetry import (
     ACTIVE_RUNS,
     AGENT_LATENCY,
     AGENT_RUNS,
+    BUDGET_SOFT_ALERT,
     CONCURRENT_SESSIONS,
     LLM_COST,
     LLM_REQUESTS,
@@ -220,6 +221,7 @@ class AgentOrchestrator:
                 run_id=state["run_id"],
                 provider=usage.provider,
                 model=usage.model,
+                stage=stage,
                 prompt_tokens=usage.prompt_tokens,
                 completion_tokens=usage.completion_tokens,
                 cost_usd=usage.cost_usd,
@@ -404,7 +406,11 @@ class AgentOrchestrator:
             async def impl(current: AgentState):
                 injection = detect_injection(current["user_message"])
                 budget = await budget_snapshot(
-                    session, self.settings, tenant_id=run.tenant_id, user_id=user.id
+                    session,
+                    self.settings,
+                    tenant_id=run.tenant_id,
+                    user_id=user.id,
+                    session_id=run.session_id,
                 )
                 force_failure = current.get("fault_mode") == "provider"
                 context = DecisionContext(
@@ -438,6 +444,22 @@ class AgentOrchestrator:
                 notes = [*current.get("notes", []), *route.notes]
                 if injection.detected:
                     notes.append("injection patterns detected in the request")
+                if budget["soft_alert"]:
+                    notes.append(
+                        "soft budget alert: "
+                        f"user {budget['user_spend_usd']:.2f}/"
+                        f"{budget['user_limit_usd']:.2f} USD, "
+                        f"tenant {budget['tenant_spend_usd']:.2f}/"
+                        f"{budget['tenant_limit_usd']:.2f} USD"
+                    )
+                    BUDGET_SOFT_ALERT.labels(scope="tenant").set(1)
+                if budget["quota_exceeded"]:
+                    notes.append(
+                        f"session token quota reached "
+                        f"({budget['tokens_used_in_session']}/{budget['token_quota']})"
+                    )
+                if budget["exceeded"] and not budget["quota_exceeded"]:
+                    notes.append("budget exhausted: real providers disabled for this run")
                 return (
                     {
                         "intent": decision.intent.value,

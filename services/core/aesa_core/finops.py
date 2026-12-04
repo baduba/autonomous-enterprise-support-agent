@@ -51,11 +51,38 @@ async def spend_usd(
     return float((await session.execute(stmt)).scalar_one())
 
 
+async def session_tokens(session: AsyncSession, *, session_id: str) -> int:
+    total = (
+        await session.execute(
+            select(
+                func.coalesce(func.sum(LLMUsage.prompt_tokens + LLMUsage.completion_tokens), 0)
+            ).where(LLMUsage.session_id == session_id)
+        )
+    ).scalar_one()
+    return int(total)
+
+
 async def budget_snapshot(
-    session: AsyncSession, settings: Settings, *, tenant_id: str, user_id: str
+    session: AsyncSession,
+    settings: Settings,
+    *,
+    tenant_id: str,
+    user_id: str,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     tenant_spend = await spend_usd(session, tenant_id=tenant_id)
     user_spend = await spend_usd(session, tenant_id=tenant_id, user_id=user_id)
+    user_ratio = (
+        user_spend / settings.budget_user_usd_month if settings.budget_user_usd_month else 0
+    )
+    tenant_ratio = (
+        tenant_spend / settings.budget_tenant_usd_month if settings.budget_tenant_usd_month else 0
+    )
+    soft_alert = max(user_ratio, tenant_ratio) >= settings.budget_soft_ratio
+    tokens_used = await session_tokens(session, session_id=session_id) if session_id else 0
+    quota_exceeded = bool(
+        settings.session_token_quota and tokens_used >= settings.session_token_quota
+    )
     return {
         "tenant_spend_usd": round(tenant_spend, 4),
         "user_spend_usd": round(user_spend, 4),
@@ -63,8 +90,15 @@ async def budget_snapshot(
         "user_limit_usd": settings.budget_user_usd_month,
         "tenant_remaining_usd": round(settings.budget_tenant_usd_month - tenant_spend, 4),
         "user_remaining_usd": round(settings.budget_user_usd_month - user_spend, 4),
+        "soft_alert": soft_alert,
+        "tokens_used_in_session": tokens_used,
+        "token_quota": settings.session_token_quota,
+        "quota_exceeded": quota_exceeded,
+        # Hard stop for *billable* providers: the router degrades to the
+        # deterministic provider and records why.
         "exceeded": user_spend >= settings.budget_user_usd_month
-        or tenant_spend >= settings.budget_tenant_usd_month,
+        or tenant_spend >= settings.budget_tenant_usd_month
+        or quota_exceeded,
     }
 
 

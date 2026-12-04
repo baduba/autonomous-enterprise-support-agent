@@ -287,6 +287,84 @@ async def finops_summary(
         )
     ).scalar_one()
 
+    stage_rows = (
+        await session.execute(
+            select(
+                LLMUsage.stage,
+                func.count(LLMUsage.id),
+                func.coalesce(func.sum(LLMUsage.prompt_tokens), 0),
+                func.coalesce(func.sum(LLMUsage.completion_tokens), 0),
+                func.coalesce(func.sum(LLMUsage.cost_usd), 0.0),
+            )
+            .where(LLMUsage.tenant_id == tenant, LLMUsage.created_at >= since)
+            .group_by(LLMUsage.stage)
+        )
+    ).all()
+    by_stage = [
+        UsageBucket(
+            key=row[0] or "unknown",
+            requests=int(row[1]),
+            prompt_tokens=int(row[2]),
+            completion_tokens=int(row[3]),
+            cost_usd=round(float(row[4]), 6),
+        )
+        for row in stage_rows
+    ]
+
+    # Attribution, not direct measurement: a run's cost is assigned to the tool it
+    # executed. Labelled as attribution in the UI so it is never read as exact.
+    tool_rows = (
+        await session.execute(
+            select(
+                ToolCall.tool,
+                func.count(func.distinct(ToolCall.run_id)),
+                func.coalesce(func.sum(LLMUsage.cost_usd), 0.0),
+            )
+            .join(LLMUsage, LLMUsage.run_id == ToolCall.run_id)
+            .where(
+                ToolCall.tenant_id == tenant,
+                ToolCall.status == "ok",
+                ToolCall.risk.in_(["low", "high"]),
+                ToolCall.started_at >= since,
+            )
+            .group_by(ToolCall.tool)
+        )
+    ).all()
+    tool_cost = [
+        {
+            "tool": row[0],
+            "runs": int(row[1]),
+            "cost_usd": round(float(row[2]), 6),
+            "cost_per_run_usd": round(float(row[2]) / int(row[1]), 8) if int(row[1]) else 0.0,
+            "basis": "attributed: run cost assigned to the executed tool",
+        }
+        for row in tool_rows
+    ]
+
+    resolved_cost = (
+        await session.execute(
+            select(func.coalesce(func.sum(LLMUsage.cost_usd), 0.0)).where(
+                LLMUsage.tenant_id == tenant,
+                LLMUsage.created_at >= since,
+                LLMUsage.run_id.in_(
+                    select(WorkflowRun.id).where(
+                        WorkflowRun.tenant_id == tenant,
+                        WorkflowRun.status == "completed",
+                        WorkflowRun.started_at >= since,
+                    )
+                ),
+            )
+        )
+    ).scalar_one()
+    avg_iterations = (
+        await session.execute(
+            select(func.coalesce(func.avg(WorkflowRun.iterations), 0)).where(
+                WorkflowRun.tenant_id == tenant,
+                WorkflowRun.status == "completed",
+                WorkflowRun.started_at >= since,
+            )
+        )
+    ).scalar_one()
     budget = await budget_snapshot(session, settings, tenant_id=tenant, user_id=principal.user_id)
     impact = financial_impact(
         settings,
@@ -310,6 +388,14 @@ async def finops_summary(
         budget_tenant_usd_month=budget["tenant_limit_usd"],
         tenant_spend_usd_month=budget["tenant_spend_usd"],
         by_model=by_model,
+        by_stage=by_stage,
+        tool_cost=tool_cost,
+        cost_per_resolved_incident_usd=(
+            round(float(resolved_cost) / int(completed), 8) if completed else 0.0
+        ),
+        avg_agent_iterations=round(float(avg_iterations), 2),
+        soft_alert=bool(budget["soft_alert"]),
+        token_quota=settings.session_token_quota,
         projected=impact["estimated"],
         assumptions=impact["assumptions"],
     )

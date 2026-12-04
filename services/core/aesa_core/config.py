@@ -58,6 +58,10 @@ class Settings(BaseSettings):
 
     budget_user_usd_month: float = 5.0
     budget_tenant_usd_month: float = 50.0
+    # Fraction of the budget that raises a soft alert before the hard stop.
+    budget_soft_ratio: float = 0.8
+    # Hard ceiling of tokens a single session may consume.
+    session_token_quota: int = 250_000
     cost_human_ticket_usd: float = 18.50
     cost_human_minutes: float = 22.0
     infra_cost_per_session_usd: float = 0.004

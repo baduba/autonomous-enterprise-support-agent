@@ -133,19 +133,24 @@ Testes: `test_scenario_a_vpn_grounded_answer` (follow-up possível),
 | 23 | Aprovação expirada deixava o run preso | rota devolvia 409 e nunca liquidava o run | marca `expired` e liquida como escalonamento seguro | `test_expired_approval_never_executes` |
 | 24 | Traces vazios apesar dos spans | `start_as_current_span` devolve gerenciador de contexto, usado como span | helper `with span(...)` que entrega o span | `tests/integration/test_observability.py` |
 
-## 5. Bugs da fase 3 (auditoria de tokens)
+## 5. Bugs da fase 3 (auditoria de tokens e carga)
 
-| # | Sintoma | Causa raiz | Correção |
-|---|---|---|---|
-| 25 | `ImportError: cannot import name 'build_prompt_text' from partially initialized module` | ciclo `prompts → providers.__init__ → cli_chat → prompts`; só aparecia quando alguém importava `aesa_agent.prompts` primeiro | re-exports do pacote `providers` resolvidos por `__getattr__` (lazy) |
-| 26 | Relatório de tokens por etapa mostrava 11 chamadas em vez de 344 | o reset da demo apagava `llm_usage`, destruindo o histórico de custo | reset limpa estado (sessões, runs, incidentes), **não** histórico (uso e auditoria) |
-| 27 | Impossível saber se o custo vinha do prompt do sistema, do catálogo de ferramentas ou dos dados | só existia `prompt_tokens` (total faturado) | coluna `prompt_chars` por chamada, agregada por etapa no relatório |
+| # | Sintoma | Causa raiz | Correção | Teste |
+|---|---|---|---|---|
+| 25 | `ImportError: cannot import name 'build_prompt_text' from partially initialized module` | ciclo `prompts → providers.__init__ → cli_chat → prompts`; só aparecia importando `aesa_agent.prompts` primeiro | re-exports do pacote `providers` via `__getattr__` (lazy) | import direto em `tests/unit` |
+| 26 | Relatório por etapa mostrava 11 chamadas em vez de 344 | reset da demo apagava `llm_usage`, destruindo o histórico de custo | reset limpa estado, **não** histórico (uso e auditoria) | `test_classification_cache` + reset |
+| 27 | Impossível saber se o custo vinha do sistema, das ferramentas ou dos dados | só existia `prompt_tokens` | coluna `prompt_chars` por chamada, agregada por etapa | relatório `stages` |
+| 28 | `aesa_queue_depth` marcava 1.075 pendentes com fila real vazia — e a guarda de carga abortou o teste por isso | métrica lia `llen` de uma lista Redis que **ninguém consumia** (a fila real é `workflow_runs.status='queued'`); a lista crescia sem limite | depth = contagem no Postgres; lista virou sinal de wake-up limitado (LTRIM 1000 + TTL) consumido por `BLPOP` | `tests/recovery/test_abandoned_runs.py`, guarda do k6 |
+| 29 | 22 runs presos em `running` depois dos testes | worker morto no meio deixa o run `running` para sempre: ninguém reivindica e o usuário não recebe resposta | `recover_stale_runs` no boot e a cada 60 s (limiar `AESA_STALE_RUN_SECONDS`) | 2 testes (run velho volta, run vivo/intocado não) |
+| 30 | 12 casos do harness falharam com `AttributeError: 'str' object has no attribute 'get'` | **bug introduzido pela própria otimização**: o marcador de truncamento era uma string dentro de uma lista de mappings | marcador virou `{"_truncated_items": n}` | a suíte de 84 casos pegou na hora |
+| 31 | Timeout do provider HTTP não era respeitado | o timeout só era aplicado quando o provider criava o próprio cliente; cliente injetado trazia o default | `timeout=` por request | `test_timeout_is_retried_and_then_succeeds` |
 
-O #26 é o mais instrutivo: um endpoint de "limpar demo" apagando histórico
-financeiro é exatamente o tipo de atalho que corrompe FinOps. Histórico não é
-estado.
+O #26 ensina outra coisa: um endpoint de "limpar demo" que apaga histórico
+financeiro é o tipo de atalho que corrompe FinOps. Histórico não é estado.
 
----
+O #30 é o exemplo que vale citar em entrevista: a otimização quebrou o contrato de
+dados do contexto e **o harness pegou antes de qualquer humano**. Foi por isso que a
+suíte roda no modo simulado a cada mudança de prompt.
 
 ## 6. Os três que mais ensinaram
 

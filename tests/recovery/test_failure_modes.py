@@ -222,6 +222,9 @@ async def test_worker_claim_is_atomic(api):
         async def start_run(self, run_id: str):
             self.calls.append(run_id)
 
+        async def refresh_gauges(self) -> None:
+            return None
+
     first = RecordingOrchestrator()
     second = RecordingOrchestrator()
     settings = api.app.state.settings

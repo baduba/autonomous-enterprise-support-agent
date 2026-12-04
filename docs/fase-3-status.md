@@ -4,7 +4,7 @@ Documento vivo. "Feito" só entra com evidência (teste, execução registrada o
 documento). A fase **não está concluída**: os critérios originais incluem itens
 bloqueados por autorização ou ainda não implementados, listados no fim.
 
-Atualizado no commit `5b1d78d`.
+Atualizado no commit de observabilidade (dashboards executivo/engenharia/FinOps).
 
 ## 1. Revisão crítica dos resultados
 
@@ -17,6 +17,39 @@ Atualizado no commit `5b1d78d`.
 | Overhead do console era inferência | [auditoria-de-tokens.md](auditoria-de-tokens.md) §1.2 | **medido** com `benchmarks/measure_cli_overhead.py`: variância até ~6×, ajuste linear inválido; a inferência anterior foi removida |
 | Escalabilidade de worker era afirmação | [benchmarks/RESULTS.md](../benchmarks/RESULTS.md), [scalability.md](scalability.md) §4 | **medido**: 1 → 2 réplicas = +27% de conversas e −37% no p95 do run (não linear) |
 | Métricas medidas/estimadas/simuladas/projetadas misturadas | [scalability.md](scalability.md) §0 | taxonomia com rótulo obrigatório por número |
+
+## 1.1 Arquitetura distribuída
+
+| Componente pedido | Status | Evidência |
+|---|---|---|
+| Rate limiting distribuído (Redis) | **feito** | `RedisRateLimiter` (ZSET atômico) + middleware com balde separado para inferência |
+| Limites por usuário/tenant/modelo/provedor | **parcial** | usuário e tenant no ledger e no rate limit; modelo no gate de concorrência; provedor no breaker |
+| Reserva atômica de orçamento | **feito** | `MemoryBudgetLedger`/`RedisBudgetLedger`; reserva antes da chamada no `_decide` |
+| Reconciliação reservado × real | **feito** | `commit(reserved, actual)` após a resposta; teste de reconciliação |
+| Concorrência distribuída | **feito** | `ConcurrencyGate` por modelo (slot com TTL) |
+| Backpressure / limite de fila | **feito** | 503 + `Retry-After` acima de `AESA_MAX_QUEUE_DEPTH` |
+| DLQ | **feito** | `DeadLetterQueue` + `aesa_dlq_depth`; teste de limite de tentativas |
+| Heartbeat de worker | **parcial** | lease com TTL e heartbeat implementados (`LeaseManager`); worker ainda usa claim no Postgres como fonte de verdade |
+| Lease distribuído por run | **parcial** | implementado e testado; ainda não é o caminho padrão do worker |
+| Idempotência das ferramentas | **feito** | chave determinística por run+tool+args no sandbox |
+| Reconexão SSE entre réplicas | **parcial** | buffer em Redis (`RedisEventBus` com histórico por run) permite reconexão em outra réplica; falta teste explícito entre réplicas |
+| Recuperação sem duplicar operação | **feito e testado** | intenção persistida antes da mutação + replay + reuso de aprovação |
+| Pooling / reutilização HTTP | **parcial** | pool SQLAlchemy; cliente HTTP do sandbox é por run (sem pool compartilhado) |
+
+### O cenário que faltava: falha entre mutação e confirmação
+
+Investiguei e **não era seguro**: na recuperação o grafo reexecutava `select_action`,
+o modelo podia escolher outro `reason`/alvo, a chave de idempotência mudava e a
+mutação rodava duas vezes.
+
+Correção em três invariantes, verificada por
+`tests/recovery/test_crash_after_mutation.py` (oráculo: `restart_count` do sandbox
+permanece 1 depois de crash + recuperação):
+
+1. a intenção (`tool` + `args`) é commitada **antes** da chamada ao sandbox;
+2. `select_action` reproduz a intenção persistida em vez de consultar o modelo;
+3. a aprovação humana já concedida é reutilizada quando ferramenta, argumentos e
+   validade coincidem — e o fluxo falha fechado se algo divergir.
 
 ## 2. Otimização de LLM sem custo adicional
 
@@ -36,6 +69,39 @@ Atualizado no commit `5b1d78d`.
 | Roteamento por complexidade | **parcial** | roteamento por **etapa** existe (`_model_for_stage`); por complexidade medida, não |
 | Compactação de resposta de ferramenta | **feito** | `compact_payload` |
 | Meta de −70% de tokens | **não comprovada** | −54,2% de **chars** no simulado e −42,9% num A/B real de 3 casos; saída (`thinking`) não controlada e console não mede custo de forma confiável |
+
+## 2.1 Governança de consumo (implementado)
+
+| Item | Status |
+|---|---|
+| Orçamento mensal por usuário e por tenant | **feito** (já existia; agora com reserva atômica) |
+| Orçamento diário | **não feito** |
+| Limites RPM/TPM | **parcial** — RPM por principal (dois baldes) e reserva de tokens; TPM por modelo não |
+| Limite de tokens por workflow | **parcial** (quota por sessão; por workflow não) |
+| Limite de chamadas por workflow | **feito** (`AESA_MAX_AGENT_ITERATIONS` + investigação limitada) |
+| Concorrência por modelo | **feito** (`AESA_LLM_MAX_CONCURRENCY`) |
+| Roteamento por complexidade / custo / disponibilidade | **parcial** (por etapa e por ordem de modelos com breaker) |
+| Alertas de aproximação | **feito** (soft ratio 0,8) |
+| Bloqueio ao atingir o orçamento | **feito** (reserva + bloqueio antes da inferência) |
+| Degradação controlada | **feito** (fallback simulado, marcado `degraded`, nunca cacheado) |
+| Controle de retry para não multiplicar custo | **feito** (retry só em 429/5xx/timeout, com teto) |
+| Custo por tentativa incluindo falhas | **parcial** (falha libera a reserva; custo real de uma falha que o provedor cobra ainda não é registrado) |
+| Métricas reais vs estimadas identificadas | **feito** (`estimated_usage`, `simulated`, `cached`) |
+
+`pytest tests/unit/test_distributed_limits.py` prova, com 50 tarefas concorrentes,
+que o limite de requisições, o orçamento e o semáforo não são ultrapassados.
+
+## 2.2 Revisão das otimizações
+
+| Risco investigado | Resultado |
+|---|---|
+| Chave de cache incompleta | **corrigido**: inclui papel, idioma, modelo e versão do prompt além do tenant |
+| Classificação reutilizada entre usuários do mesmo tenant | **bloqueado** por teste (mesma mensagem, papéis diferentes → sem reuso) |
+| Early stopping prematuro | **mitigado**: só para quando a evidência já é suficiente e há observação |
+| Compactação removendo evidência crítica | **testado**: campos de verificação preservados; truncamento é marcado |
+| Filtro de schema prejudicando intenção errada | **mitigado**: o filtro é de payload, `allowed_tools` continua amplo; teste garante que nenhuma ferramenta sai da autorização |
+| Decisão degradada no cache | **corrigido**: `route.degraded` não entra no cache (teste com provider quebrado) |
+| Kill switch restaurando a linha de base | **corrigido e medido**: OFF = 2.556.845 chars / 344 chamadas, idêntico à medição original; ON = 1.171.638 / 253 (−54,2%) |
 
 ## 3. Gateway de LLM
 
@@ -100,10 +166,16 @@ Atualizado no commit `5b1d78d`.
 
 | Item | Status |
 |---|---|
-| Métricas de fila, workers, pool, tokens por etapa, custo por ticket, taxa autônoma | **feito** (`/metrics`, `/observability/overview`, página Observabilidade) |
-| Visão operacional e visão executiva separadas | **parcial** (uma página com abas; falta a visão executiva dedicada) |
-| Waterfall / timeline / gargalo por componente | **feito** (live agent + traces) |
-| Dashboards Grafana provisionados | **existe** (14 painéis); precisa incorporar `queue_depth` corrigido, worker utilization e cache hit rate |
+| Dashboard executivo | **feito** (`aesa-executive`: volume, resolução, escalonamento, custo/chamado, consumo por tenant, disponibilidade, economia **projetada** rotulada) |
+| Dashboard de engenharia | **feito** (`aesa-engineering`: sessões, SSE, ativos/enfileirados, RPS, p95, espera em fila, slots, pool, DLQ, recuperados, provider failures, breakers, 5xx) |
+| Dashboard de IA/FinOps | **feito** (`aesa-ai-finops`: tokens por etapa/modelo/direção, custo por etapa, cache hit rate, tokens por workflow, custo por resolvido, TTFT) |
+| Coleta de worker e sandbox | **feito**: worker em `:9101`, sandbox em `/metrics`; os quatro alvos ficam `up` |
+| Waterfall / timeline | **feito** (live agent + traces) |
+| CPU/memória por componente e Redis | **pendente** (cAdvisor / redis_exporter) |
+| Correlação logs/traces/métricas | **feito via trace_id**; logs ainda não são exportados ao Loki |
+
+Ver [observabilidade.md](observabilidade.md) para os painéis e o fluxograma de
+diagnóstico de gargalo.
 
 ## 7. Infraestrutura econômica
 

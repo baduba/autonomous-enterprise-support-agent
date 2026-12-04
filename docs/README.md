@@ -1,25 +1,29 @@
-# Documentation
+# Documentação
 
-| Document | What it answers |
+| Documento | O que responde |
 |---|---|
-| [architecture.md](architecture.md) | How the services fit together, the 12-state workflow, approval state machine, scaling model, limitations |
-| [scalability.md](scalability.md) | What was measured, what the numbers imply, and what must change for 4,000 sessions |
-| [security-review.md](security-review.md) | OWASP LLM Top 10 evidence review, approval integrity, open items |
-| [failure-scenarios.md](failure-scenarios.md) | 12 failure drills with the test that proves each one |
-| [bugs.md](bugs.md) | 24 bugs found by running the system: symptom → root cause → fix → regression test |
-| [finops.md](finops.md) | Attribution (tenant, user, run, stage, tool), limits, unit economics, cost levers |
-| [sliplane-plan.md](sliplane-plan.md) | Hosting plan with real list prices; **not provisioned**, needs authorisation |
-| [demo.md](demo.md) | Accounts and the six scenarios, step by step |
-| [deployment.md](deployment.md) | Docker Compose and Sliplane, production checklist |
-| [threat-model.md](threat-model.md) | Threats mapped to controls and to the tests that prove them |
-| [interview-guide.md](interview-guide.md) | 15-minute walkthrough and the questions this design answers (PT + EN) |
-| [adr/](adr) | Why the key decisions were made |
-| [runbooks/](runbooks) | What to do when escalation spikes, the provider is down, the DB saturates or the demo needs a reset |
+| [architecture.md](architecture.md) | Como os serviços se encaixam, o workflow de 12 estados, a máquina de estados da aprovação, modelo de escala e limitações |
+| [harness.md](harness.md) | Como a avaliação funciona: datasets, modos, métricas exatas, relatório, armadilhas |
+| [auditoria-de-tokens.md](auditoria-de-tokens.md) | Onde os tokens são gastos (medido por etapa), o que já foi reduzido (−20% mensurado) e o plano para 70% |
+| [bugs.md](bugs.md) | 27 bugs encontrados executando o sistema: sintoma → causa → correção → teste |
+| [aprendizados-e-boas-praticas.md](aprendizados-e-boas-praticas.md) | Lições reutilizáveis por tema e checklist para o próximo projeto de agente |
+| [scalability.md](scalability.md) | O que foi medido, o que implica e o que precisa mudar para 4.000 sessões |
+| [security-review.md](security-review.md) | Revisão de evidências OWASP LLM Top 10, integridade de aprovação, itens abertos |
+| [failure-scenarios.md](failure-scenarios.md) | 12 exercícios de falha com o teste que prova cada um |
+| [finops.md](finops.md) | Atribuição (tenant, usuário, run, etapa, ferramenta), limites, economia unitária |
+| [sliplane-plan.md](sliplane-plan.md) | Plano de hospedagem com preços de lista; **não provisionado**, exige autorização |
+| [demo.md](demo.md) | Contas e os seis cenários, passo a passo |
+| [deployment.md](deployment.md) | Docker Compose, Sliplane e checklist de produção |
+| [threat-model.md](threat-model.md) | Ameaças mapeadas para controles e para os testes que provam |
+| [interview-guide.md](interview-guide.md) | Roteiro de 15 minutos e perguntas/respostas (PT + EN) |
+| [REQUIREMENTS_TRACEABILITY.md](REQUIREMENTS_TRACEABILITY.md) | Requisito → status → evidência, com os gaps declarados |
+| [adr/](adr) | Por que as decisões principais foram tomadas |
+| [runbooks/](runbooks) | O que fazer com escalonamento alto, provider fora, banco saturado, reset da demo |
 
-Related artefacts outside `docs/`:
+Artefatos fora de `docs/`:
 
-- `evaluations/RESULTS.md` — simulated vs real-LLM results, kept separate, with the overfitting caveat
-- `evaluations/report-simulated.json` (84 cases), `evaluations/report-real-*.json` (real console LLM)
-- `benchmarks/RESULTS.md` — measured capacity, hardware, config and the commands used
-- `packages/contracts/openapi*.json` — the HTTP contracts, generated from the apps
-- `observability/` — Prometheus rules, Grafana dashboard, OTel collector and Tempo configs
+- `evaluations/RESULTS.md` — simulado vs LLM real, separados, com a ressalva de overfitting
+- `evaluations/report-simulated.json` (84 casos), `evaluations/report-real-*.json` (console real)
+- `benchmarks/RESULTS.md` — capacidade medida, hardware, configuração e comandos
+- `packages/contracts/openapi*.json` — contratos HTTP gerados das aplicações
+- `observability/` — regras Prometheus, dashboard Grafana, coletor OTel, Tempo

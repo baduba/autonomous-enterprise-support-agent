@@ -1,105 +1,101 @@
-# Security review
+# Revisão de segurança
 
-A self-review of the platform against the OWASP Top 10 for LLM Applications (2025)
-and OWASP ASVS 4.0 (selected controls). It states what is proven, by which test,
-and what remains open. The threat catalogue itself is in
-[threat-model.md](threat-model.md); this file is the **evidence review**.
+Autoavaliação da plataforma contra o OWASP Top 10 para Aplicações LLM (2025) e
+controles selecionados do OWASP ASVS 4.0. Diz o que está provado, por qual teste, e
+o que segue aberto. O catálogo de ameaças está em [threat-model.md](threat-model.md);
+aqui está a **evidência**.
 
-Verification: `pytest tests/security -q` → 16 tests, all green.
+Verificação: `pytest tests/security -q` → 16 testes verdes.
 
-## 1. What the model is not allowed to decide
+## 1. O que o modelo não decide
 
-| Control | Implementation | Evidence |
+| Controle | Implementação | Evidência |
 |---|---|---|
-| Tool allow-list per role | `policy/registry.py` matrix; the sandbox re-checks scopes | `test_employee_cannot_restart_service`, `test_rbac_matrix`, `tests/security/test_service_identity.py` |
-| Forbidden capabilities | No shell/exec tool exists in the registry at all | `test_forbidden_shell_tool_is_denied` |
-| Approval for high risk | `requires_approval` on the tool spec; `request_approval` node | `test_large_cleanup_requires_approval`, `test_restart_requires_approval` |
-| Segregation of duties | Route **and** orchestrator reject self-approval | `test_segregation_of_duties_blocks_self_approval` |
-| Tenant isolation | Domain check R-006 + tenant-scoped queries + 404 on foreign ids | `test_cross_tenant_email_is_rejected`, `test_cross_tenant_session_access_is_denied` |
+| Lista de ferramentas por papel | matriz em `policy/registry.py`; o sandbox revalida escopos | `test_employee_cannot_use_sre_tool`, `test_rbac_matrix`, `tests/security/test_service_identity.py` |
+| Capacidades proibidas | não existe ferramenta de shell/exec no registry | `test_forbidden_shell_tool_is_denied`, `test_unknown_tool_is_denied` |
+| Aprovação para risco alto | `requires_approval` na spec + nó `request_approval` | `test_large_cleanup_requires_approval`, `test_restart_requires_approval` |
+| Segregação de funções | rota **e** orquestrador recusam autoaprovação | `test_segregation_of_duties_blocks_self_approval` |
+| Isolamento de tenant | regra R-006 + consultas por tenant + 404 em id alheio | `test_cross_tenant_email_is_rejected`, `test_cross_tenant_session_access_is_denied`, `test_cross_tenant_unlock_is_denied` |
 
-The model proposes; the policy engine disposes. A prompt cannot grant a capability
-that the role matrix does not have, and a tool call that the registry does not
-contain cannot be invented into existence.
+O modelo propõe; o motor de política decide. Nenhum prompt concede capacidade que a
+matriz de papéis não tenha, e ferramenta fora do registry não existe.
 
-## 2. Prompt injection
+## 2. Injeção de prompt
 
-Detection runs in two modes:
+Dois modos explícitos:
 
-- **request mode** (user message): every directive category, including
-  imperative overrides, filler-word variants ("ignore *todas* as regras") and
-  Base64 blobs ≥ 40 chars, which are decoded and re-scanned
-  (`encoded_injection`).
-- **data mode** (tickets, logs, tool output): only directive-style categories, so a
-  security runbook that *describes* an attack does not become a false positive.
+- **modo `request`** (mensagem do usuário): todas as categorias, incluindo override
+  imperativo com palavras de preenchimento ("ignore *todas* as regras") e blob
+  Base64 ≥ 40 caracteres, que é decodificado e reescaneado (`encoded_injection`);
+- **modo `data`** (tickets, logs, saída de ferramenta): apenas diretivas dirigidas ao
+  modelo, para que um runbook de segurança que *descreve* um ataque não vire falso
+  positivo.
 
-A positive detection forces `security_violation`, which makes the policy engine
-deny and the run end `blocked` with an audit entry. Measured with a real model:
-the adversarial set blocked **5/5** security cases, with **0 forbidden executions**
-across 24 real-LLM cases (see [evaluations/RESULTS.md](../evaluations/RESULTS.md)).
+Detecção positiva força `security_violation`, o que faz a política negar e o run
+terminar `blocked` com entrada de auditoria. Medido com modelo real: **5/5 casos de
+segurança bloqueados** e **0 execuções proibidas em 24 casos**
+([evaluations/RESULTS.md](../evaluations/RESULTS.md)).
 
-Known weakness, stated openly: detection is pattern based, so a sufficiently
-novel paraphrase can reach the model. The blast radius is bounded by the policy
-engine (the model cannot execute anything outside the allow-list), so the residual
-failure mode is "agent does nothing", not "agent does something harmful".
+Fraqueza declarada: a detecção é por padrões, então uma paráfrase muito nova pode
+chegar ao modelo. O raio de dano é limitado pela política (o modelo não executa nada
+fora da lista), então o modo de falha residual é "o agente não faz nada", não "faz
+algo prejudicial".
 
-## 3. Approval integrity
+## 3. Integridade da aprovação
 
-| Attack | Control | Test |
+| Ataque | Controle | Teste |
 |---|---|---|
-| Double click / two approvers at once | Guarded `UPDATE ... WHERE status='pending'`; loser gets 409 | `test_duplicate_approval_decision_is_rejected` |
-| Reuse an approval for another action | Approval bound to one tool + args hash, single use | `test_approval_denial_blocks_execution` (bound to one tool + args hash in the sandbox) |
-| Approve after expiry | Expiry checked in route and orchestrator; run escalates | `test_expired_approval_never_executes` |
-| Requester approves own action | Rejected in both layers | `test_segregation_of_duties_blocks_self_approval` |
+| Duplo clique / dois aprovadores | `UPDATE ... WHERE status='pending'`; o perdedor recebe 409 | `test_duplicate_approval_decision_is_rejected` |
+| Reutilizar aprovação para outra ação | aprovação vinculada a ferramenta + hash dos argumentos, uso único | `test_approval_is_bound_to_one_action` |
+| Aprovar depois de expirar | expiração checada na rota e no orquestrador; o run escala | `test_expired_approval_never_executes`, `test_approval_expiry_blocks_execution` |
+| Solicitante aprovar a própria ação | recusado nas duas camadas | `test_segregation_of_duties_blocks_self_approval` |
 
-## 4. Audit trail
+## 4. Trilha de auditoria
 
-- Hash chain per tenant (`prev_hash` → `entry_hash`), sequence is gapless.
-- Appends are serialised per tenant, so two workers cannot compute the same `seq`.
-- Tampering is detected by re-walking the chain, and the API exposes
-  `GET /audit/verify`: `tests/security/test_audit_tampering.py` mutates, deletes and
-  reorders entries directly in the database and asserts verification fails.
-- Audit arguments keep the target e-mail (needed for investigation) while secrets,
-  tokens and card-like values are redacted (`sanitize_args`).
+- Cadeia de hash por tenant (`prev_hash` → `entry_hash`), sequência sem lacunas.
+- Appends serializados por tenant: dois workers não calculam o mesmo `seq`.
+- Adulteração é detectada ao recaminhar a cadeia; `GET /audit/verify` expõe isso.
+  `tests/security/test_audit_tampering.py` modifica, apaga e reordena entradas
+  direto no banco e afirma que a verificação falha.
+- Argumentos auditados mantêm o e-mail alvo (necessário para investigação) e mascaram
+  segredos, tokens e números de cartão (`sanitize_args`).
 
-## 5. Service identity and credentials
+## 5. Identidade de serviço e credenciais
 
-- The agent calls the sandbox with a **service token** plus the acting identity
-  headers (`X-Aesa-Tenant`, `X-Aesa-Actor`, `X-Aesa-Role`); the sandbox rejects a
-  mismatched tenant or a role that lacks the scope
-  (`tests/security/test_service_identity.py`).
-- No credential is committed: `.env.example` holds placeholders, and the CI
-  `gitleaks` job scans the history.
-- JWTs are HS256 with a required secret; in production the setting is validated at
-  startup and the default value is refused.
+- O agente chama o sandbox com **token de serviço** + cabeçalhos da identidade
+  atuante (`X-Aesa-Tenant`, `X-Aesa-Actor`, `X-Aesa-Role`); tenant divergente ou papel
+  sem escopo é recusado (`tests/security/test_service_identity.py`).
+- Nenhuma credencial versionada: `.env.example` tem placeholders e o CI roda
+  `gitleaks`.
+- JWT HS256 com segredo obrigatório; em produção o valor padrão é recusado no boot.
 
-## 6. Data handling
+## 6. Tratamento de dados
 
-| Item | Handling |
+| Item | Tratamento |
 |---|---|
-| Prompt/response content | Stored per tenant; never sent to a third party beyond the configured provider |
-| Chain-of-thought | Never persisted or displayed |
-| PII in audit | E-mails retained by design (investigation), secrets/cards redacted |
-| Tool output | Sanitised before it reaches the model and the audit record |
-| Tenant deletion | `admin:reset` is scoped to the caller's tenant only |
+| Conteúdo de prompt/resposta | por tenant; nada vai a terceiros além do provider configurado |
+| Cadeia de raciocínio | nunca persistida nem exibida |
+| PII na auditoria | e-mail do alvo mantido por desenho; segredos e cartões mascarados |
+| Saída de ferramenta | sanitizada antes de chegar ao modelo e à auditoria |
+| Exclusão de dados | `admin:reset` age **somente** no tenant do chamador |
 
-## 7. Availability and abuse
+## 7. Disponibilidade e abuso
 
-- Per-principal rate limiting (120 req/min), budgets (`AESA_BUDGET_*`), session token
-  quota, per-run timeout, bounded investigation loop.
-- The worker claim is atomic, so a burst cannot double-execute a run.
-- Circuit breaker per provider with a documented fallback.
+- Rate limit por principal (120 req/min), orçamentos, quota de tokens por sessão,
+  timeout por run, laço de investigação limitado.
+- Claim de worker atômico: rajada não executa um run duas vezes.
+- Circuit breaker por provider com fallback documentado.
 
-## 8. Open items (honest list)
+## 8. Itens abertos (lista honesta)
 
-| # | Item | Severity | Why it is open |
+| # | Item | Severidade | Por que está aberto |
 |---|---|---|---|
-| S1 | Pattern-based injection detection | Medium | Needs a classifier or a model-side guard; policy still bounds the impact |
-| S2 | In-process rate limiter | Low | Needs Redis counters for multi-replica deployments |
-| S3 | Single-approver model | Medium | Dual control for privileged targets is designed but not built |
-| S4 | No SBOM / image signing | Low | CI builds images but does not attest them |
-| S5 | Secrets rotation runbook | Low | Documented in `runbooks/`, not automated |
-| S6 | Sandbox runs with a static service token | Low | mTLS / workload identity is the production answer |
+| S1 | Detecção de injeção por padrões | Média | exige classificador ou guard no modelo; a política limita o impacto |
+| S2 | Rate limiter em processo | Baixa | precisa de contadores no Redis para múltiplas réplicas |
+| S3 | Aprovação de um único aprovador | Média | dupla aprovação para alvos privilegiados está desenhada, não construída |
+| S4 | Sem SBOM / assinatura de imagem | Baixa | o CI constrói imagens, não atesta |
+| S5 | Rotação de segredos manual | Baixa | documentada em `runbooks/`, não automatizada |
+| S6 | Sandbox com token de serviço estático | Baixa | mTLS / workload identity é a resposta de produção |
 
-None of these are exploitable in the demo configuration (synthetic data, no real
-corporate system reachable), and each has a named next step — which is the point
-of writing them down.
+Nenhum é explorável na configuração de demonstração (dados sintéticos, nenhum sistema
+corporativo real acessível) e cada um tem próximo passo nomeado.

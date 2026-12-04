@@ -1,111 +1,103 @@
-# Sliplane deployment plan (not provisioned)
+# Plano de deploy no Sliplane (não provisionado)
 
-Status: **plan only.** Nothing has been created, no credential exists in this
-repository, and provisioning requires an explicit human decision because it creates
-**paid resources**.
+Status: **somente plano.** Nada foi criado, nenhuma credencial está no repositório e
+provisionar exige decisão humana explícita, porque cria **recursos pagos**.
 
-Prices below are the public list prices from the Sliplane pricing page (Germany
-region, **VAT excluded**, read in December 2026). They are the platform's numbers,
-not measurements of this workload.
+Preços abaixo são os públicos da página de preços do Sliplane (região Alemanha,
+**sem VAT**, lidos em dezembro de 2026). São números da plataforma, não medição desta
+carga.
 
-## The stack that has to run
+## 1. O que precisa rodar
 
-| Component | Kind | Public | Why it exists |
+| Componente | Tipo | Público | Por quê |
 |---|---|---|---|
-| `web` | App runtime (Next.js) | **yes** | the only user-facing surface |
-| `api` | App runtime (FastAPI) | yes (for SSE + CORS) | REST + SSE, auth, approvals, audit |
-| `worker` | App runtime | no | consumes queued runs |
-| `sandbox` | App runtime | no | simulated enterprise systems, internal token only |
-| `redis` | 1-click preset | no | run queue, event bus, replays |
-| `postgres` | **managed** Postgres | no | durable state + hash-chained audit |
+| `web` | app runtime (Next.js) | **sim** | única superfície para o usuário |
+| `api` | app runtime (FastAPI) | sim (para SSE + CORS) | REST + SSE, auth, aprovações, auditoria |
+| `worker` | app runtime | não | consome runs da fila |
+| `sandbox` | app runtime | não | sistemas corporativos simulados, token interno |
+| `redis` | preset 1-clique | não | fila de runs, barramento, replay |
+| `postgres` | **gerenciado** | não | estado durável + cadeia de auditoria |
 
-Optional for a reviewer-facing demo: Prometheus + Grafana + Tempo + OTel collector
-(the `observability` profile).
+Opcional para demo com avaliador técnico: Prometheus + Grafana + Tempo + OTel
+(profile `observability`).
 
-## Cost options
+## 2. Opções de custo
 
-| Tier | Servers | Managed PG | Monthly (excl. VAT) | What you get |
+| Tier | Servidores | Postgres gerenciado | Mensal (sem VAT) | O que entrega |
 |---|---|---|---|---|
-| **Minimal** | 1 × Base (2 vCPU / 2 GB, €17.80) | PG Starter (1 vCPU / 1 GB, €19.00) | **€36.80** | Fits web+api+worker+sandbox+redis only with tight memory; expect swaps under any concurrency. Demo-only, cold-start risk. |
-| **Recommended demo** | 1 × Large (4 vCPU / 8 GB, €45.00) | PG Base (1 vCPU / 2 GB, €24.70) | **€69.70** | Comfortable for 10–25 concurrent sessions (the measured envelope), observability off. |
-| **Demo + observability** | Large (€45.00) + Medium (3 vCPU / 4 GB, €28.80) | PG Base (€24.70) | **€98.50** | Second server runs sandbox + redis + Prometheus/Grafana/Tempo so traces and dashboards are live during the interview. |
-| **Small production-ish** | 2 × X-Large (8 vCPU / 16 GB, €88.20 each) | PG Medium (2 vCPU / 4 GB, €45.00) | **€221.40** | N api replicas + N worker replicas, still a single Postgres and no HA. |
+| **Mínimo** | 1 × Base (2 vCPU / 2 GB, €17,80) | PG Starter (1 vCPU / 1 GB, €19,00) | **€36,80** | cabe com aperto; risco de swap sob concorrência |
+| **Demo recomendado** | 1 × Large (4 vCPU / 8 GB, €45,00) | PG Base (1 vCPU / 2 GB, €24,70) | **€69,70** | confortável para 10–25 sessões concorrentes, sem observabilidade |
+| **Demo + observabilidade** | Large (€45,00) + Medium (3 vCPU / 4 GB, €28,80) | PG Base (€24,70) | **€98,50** | segundo servidor roda sandbox, redis e Prometheus/Grafana/Tempo |
+| **Produção pequena** | 2 × X-Large (8 vCPU / 16 GB, €88,20 cada) | PG Medium (2 vCPU / 4 GB, €45,00) | **€221,40** | N réplicas de api e worker, ainda um Postgres e sem HA |
 
-Notes that change the arithmetic:
+O que muda a conta:
 
-- Sliplane bills **per server**, and services on one server are free, so packing
-  services is the lever. RAM, not vCPU, is the binding constraint here (Next.js +
-  uvicorn + worker + sandbox ≈ 1.6–2.2 GB at rest, more under load).
-- Storage: 20 GB per server and 10 GB per Postgres are included; AESA's data is
-  small (synthetic), so no extra block storage is needed for a demo.
-- Egress is free on the app runtime and on Postgres, so there is no traffic trap.
-- Managed Postgres advertises **100 max connections**; the API pool is 10 + 20
-  overflow **per process**, so more than ~3 API replicas would need a smaller pool
-  or PgBouncer even on the biggest plan.
-- Excluded: a domain (Sliplane subdomains and SSL are free), the LLM console
-  subscription (not billed per token here), and the engineer's time.
+- O Sliplane cobra **por servidor** e serviços no mesmo servidor são gratuitos:
+  empacotar é a alavanca. **RAM**, não vCPU, é o limitante (Next + uvicorn + worker +
+  sandbox ≈ 1,6–2,2 GB em repouso).
+- 20 GB por servidor e 10 GB por Postgres estão inclusos; os dados são sintéticos.
+- Egress é gratuito no app runtime e no Postgres.
+- O Postgres gerenciado anuncia **100 conexões**; o pool da API é 10 + 20 overflow
+  **por processo**, então acima de ~3 réplicas de API já é preciso pool menor ou
+  PgBouncer, mesmo no maior plano.
+- Fora da conta: domínio (subdomínio e SSL são gratuitos), assinatura do console LLM
+  (não cobrada por token aqui) e o tempo do engenheiro.
 
-## Target architecture
+## 3. Arquitetura alvo
 
 ```mermaid
 flowchart TB
-  U["Browser / reviewer"] -->|HTTPS + SSE| WEB["web (public)"]
-  WEB -->|REST + SSE| API["api (public)"]
-  API --> RD[("redis (internal)")]
-  WK["worker (internal)"] --> RD
-  API --> PG[("managed Postgres")]
+  U["Navegador / avaliador"] -->|HTTPS + SSE| WEB["web (público)"]
+  WEB -->|REST + SSE| API["api (público)"]
+  API --> RD[("redis (interno)")]
+  WK["worker (interno)"] --> RD
+  API --> PG[("Postgres gerenciado")]
   WK --> PG
-  WK --> SB["sandbox (internal)"]
+  WK --> SB["sandbox (interno)"]
   API --> SB
-  subgraph s2["optional second server"]
+  subgraph s2["segundo servidor (opcional)"]
     SB
     OBS["prometheus + grafana + tempo + otel"]
   end
 ```
 
-## Provisioning steps (when authorised)
+## 4. Passos de provisionamento (quando autorizado)
 
-1. Create a **new isolated project** `aesa` — never reuse an existing project.
-2. Add **Managed PostgreSQL** (PG Base), record the connection string as a secret,
-   run `CREATE EXTENSION IF NOT EXISTS vector;` only if
+1. Criar **projeto novo e isolado** `aesa` — nunca reutilizar projeto existente.
+2. Adicionar **PostgreSQL gerenciado** (PG Base), guardar a connection string como
+   secret; rodar `CREATE EXTENSION IF NOT EXISTS vector;` só se
    `AESA_SEARCH_BACKEND=pgvector`.
-3. Add **Redis** from the preset; keep it internal.
-4. Deploy `sandbox` from `infrastructure/docker/sandbox.Dockerfile`; internal only;
-   secrets: `AESA_SANDBOX_SERVICE_TOKEN`.
-5. Deploy `api` from `infrastructure/docker/api.Dockerfile`; set
-   `AESA_JWT_SECRET` (generated, not defaulted), `AESA_DATABASE_URL`,
-   `AESA_REDIS_URL`, `AESA_SANDBOX_BASE_URL=http://sandbox:8081`,
-   `AESA_RUN_DISPATCH=queue`, `AESA_CORS_ORIGINS=https://<web-domain>`.
-6. Deploy `worker` from `infrastructure/docker/worker.Dockerfile` with
-   `AESA_RUN_DISPATCH=queue`, `AESA_WORKER_CONCURRENCY=8`, internal only.
-7. Deploy `web` from `apps/web/Dockerfile` with build arg
-   `NEXT_PUBLIC_API_BASE_URL=https://<api-domain>/api/v1`; attach the domain here.
-8. Seed the demo data once: `python -m aesa_api.seed_cli` (or let the API seed on
-   boot with `AESA_DEMO_MODE=true`).
-9. Verify: `GET /readyz` → 200, `GET /audit/verify` → `valid: true`, run scenario A
-   from the `/demo` page, then `POST /admin/demo/reset` to leave it clean.
+3. Adicionar **Redis** pelo preset, interno.
+4. Deploy do `sandbox` a partir de `infrastructure/docker/sandbox.Dockerfile`;
+   interno; secret `AESA_SANDBOX_SERVICE_TOKEN`.
+5. Deploy da `api` a partir de `infrastructure/docker/api.Dockerfile`; definir
+   `AESA_JWT_SECRET` (gerado, nunca padrão), `AESA_DATABASE_URL`, `AESA_REDIS_URL`,
+   `AESA_SANDBOX_BASE_URL=http://sandbox:8081`, `AESA_RUN_DISPATCH=queue`,
+   `AESA_CORS_ORIGINS=https://<dominio-web>`.
+6. Deploy do `worker` com `AESA_RUN_DISPATCH=queue` e
+   `AESA_WORKER_CONCURRENCY=8`, interno.
+7. Deploy do `web` com build arg
+   `NEXT_PUBLIC_API_BASE_URL=https://<dominio-api>/api/v1`, domínio anexado aqui.
+8. Semear a demo uma vez: `python -m aesa_api.seed_cli` (ou seed no boot com
+   `AESA_DEMO_MODE=true`).
+9. Verificar: `GET /readyz` 200, `GET /audit/verify` com `valid: true`, rodar o
+   cenário A na página `/demo` e depois `POST /admin/demo/reset` para deixar limpo.
 
-Estimated hands-on time: 45–75 minutes for steps 1–9, mostly image builds.
+Tempo estimado de execução manual: 45–75 minutos (a maior parte em build de imagem).
 
-## What the demo tier cannot do (be explicit in the interview)
+## 5. O que o tier de demo não faz (dizer na entrevista)
 
-- **No HA.** One server per role; if it restarts, SSE streams drop (clients
-  reconnect with `Last-Event-ID`) and in-flight runs resume from their checkpoint
-  via the queue.
-- **Single Postgres.** Backups are managed; failover is not.
-- **Not the 4,000-session target.** The measured envelope is 10 concurrent sessions
-  on this class of hardware ([benchmarks/RESULTS.md](../benchmarks/RESULTS.md)).
-  Beyond that, the structural fixes listed in [scalability.md](scalability.md)
-  (audit chain partitioning, pooler, Redis-backed SSE ring and rate limiter) come
-  first.
-- **Cold LLM latency.** With the real console provider, each decision costs seconds;
-  the demo page shows real numbers, so long turns are a feature of the measurement,
-  not a bug.
+- **Sem HA.** Um servidor por papel; restart derruba streams SSE (o cliente reconecta
+  com `Last-Event-ID`) e runs em voo retomam do checkpoint pela fila.
+- **Postgres único.** Backup gerenciado, failover não.
+- **Não é o alvo de 4.000 sessões.** O envelope medido é 10 sessões concorrentes nesta
+  classe de hardware ([benchmarks/RESULTS.md](../benchmarks/RESULTS.md)).
+- **Latência real do LLM.** Com o console, cada decisão custa segundos; a página
+  `/demo` mostra números reais, então turno longo é medição, não bug.
 
-## Cost control if it stays up
+## 6. Controle de custo se ficar no ar
 
-- `AESA_BUDGET_TENANT_USD_MONTH` and `AESA_SESSION_TOKEN_QUOTA` bound model spend.
-- The rate limiter (120 req/min per principal) bounds accidental load.
-- Sliplane bills per server, so a demo left running costs the same whether it is
-  used or idle; the honest answer for a portfolio is to provision for the interview
-  window and tear down afterwards.
+- `AESA_BUDGET_TENANT_USD_MONTH` e `AESA_SESSION_TOKEN_QUOTA` limitam gasto de modelo.
+- Rate limit (120 req/min por principal) limita carga acidental.
+- O Sliplane cobra por servidor: demo parada custa igual à usada. Para portfólio, o
+  honesto é provisionar na janela da entrevista e desligar depois.

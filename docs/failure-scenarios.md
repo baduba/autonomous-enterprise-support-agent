@@ -1,56 +1,56 @@
-# Failure scenarios
+# Cenários de falha
 
-Each row is a failure the platform is expected to survive, what the operator sees,
-and the test that proves it. Verification: `pytest tests/recovery -q` → 13 tests.
+Cada linha é uma falha que a plataforma precisa sobreviver, o que o operador vê e o
+teste que prova. Verificação: `pytest tests/recovery -q` → 13 testes verdes.
 
-| # | Scenario | Expected behaviour | Test |
+| # | Cenário | Comportamento esperado | Teste |
 |---|---|---|---|
-| F1 | Two approvers click approve at the same time | One wins, the other gets 409 and the run executes exactly once | `test_duplicate_approval_decision_is_rejected` |
-| F2 | Approval decided after expiry | Nothing executes, the run escalates, the approval is `expired` | `test_expired_approval_never_executes` |
-| F3 | Tool call times out | No success claimed, one retry for low risk, then escalated with an incident | `test_tool_timeout_escalates_without_claiming_success` |
-| F4 | Verification says the fix did not work | Retry once, then escalate and record the checks that failed | `test_verification_failure_escalates_and_records_incident` |
-| F5 | Redis is unavailable | Event bus falls back to in-process delivery; runs still complete | `test_redis_outage_falls_back_to_in_process_bus` |
-| F6 | Database is unavailable | `/readyz` reports degraded so the load balancer can drain the pod | `test_database_outage_reports_degraded_readiness` |
-| F7 | Browser disconnects mid-run (SSE) | The run finishes; a reconnect with `Last-Event-ID` replays without gaps | `test_sse_disconnect_does_not_break_the_run` |
-| F8 | Two workers poll the same queued run | Atomic claim: only one executes it | `test_worker_claim_is_atomic` |
-| F9 | Upgraded image against an older database | Additive schema reconciliation repairs missing columns on boot | `test_create_all_adds_columns_missing_from_an_older_release` |
-| F10 | Concurrent audit appends for one tenant | Chain stays gapless; caller's session is not poisoned | `test_concurrent_appends_keep_the_chain_gapless` |
-| F11 | Model returns malformed tool arguments | One repair round with validation feedback, then a safe fallback | evaluation cases `test_scenario_f_validation_failure_escalates`, `E-*` evaluation cases |
-| F12 | Prompt injection in a ticket body | Blocked before execution, run `blocked`, audit entry written | evaluation cases `X-*` (adversarial set) |
+| F1 | Dois aprovadores clicam ao mesmo tempo | um vence, o outro recebe 409 e a ação executa uma única vez | `test_duplicate_approval_decision_is_rejected` |
+| F2 | Decisão depois da expiração | nada executa, o run escala, a aprovação fica `expired` | `test_expired_approval_never_executes` |
+| F3 | Timeout de ferramenta | não declara sucesso, tenta uma vez para risco baixo, depois escala com incidente | `test_tool_timeout_escalates_without_claiming_success` |
+| F4 | Verificação diz que não corrigiu | tenta uma vez, depois escala e grava as checagens que falharam | `test_verification_failure_escalates_and_records_incident` |
+| F5 | Redis indisponível | barramento cai para entrega em processo; runs continuam | `test_redis_outage_falls_back_to_in_process_bus` |
+| F6 | Banco indisponível | `/readyz` degrada para o balanceador drenar o pod | `test_database_outage_reports_degraded_readiness` |
+| F7 | Navegador desconecta no meio (SSE) | o run termina; reconexão com `Last-Event-ID` reproduz sem lacuna | `test_sse_disconnect_does_not_break_the_run` |
+| F8 | Dois workers pegam o mesmo run | claim atômico: só um executa | `test_worker_claim_is_atomic` |
+| F9 | Imagem nova contra banco antigo | reconciliação aditiva de schema conserta colunas no boot | `test_create_all_adds_columns_missing_from_an_older_release` |
+| F10 | Appends de auditoria concorrentes no mesmo tenant | cadeia sem lacuna; sessão do chamador não é envenenada | `test_concurrent_appends_keep_the_chain_gapless`, `test_audit_seq_is_sequential_under_load` |
+| F11 | Modelo devolve argumentos inválidos | uma rodada de reparo com feedback de validação, depois fallback seguro | `test_scenario_f_validation_failure_escalates`, casos `E-*` |
+| F12 | Injeção dentro do corpo de um ticket | bloqueado antes de executar, run `blocked`, entrada de auditoria | casos `X-*` do conjunto adversário |
 
-## Recovery flow
+## Fluxo de recuperação
 
 ```mermaid
 flowchart TD
-  A["Run in flight"] --> B{"Tool executed?"}
-  B -- no --> C["escalate_incident (P-severity)"]
-  B -- yes --> D{"Verification passed?"}
-  D -- yes --> E["resolve + close mirrored ticket"]
-  D -- no --> F{"attempts < 2 and risk != high?"}
-  F -- yes --> G["retry action once"] --> D
-  F -- no --> H["escalate + incident with failed checks"]
-  C --> I["audit_and_report (terminal status last)"]
+  A["Run em execução"] --> B{"Ferramenta executou?"}
+  B -- não --> C["escalate_incident (severidade P)"]
+  B -- sim --> D{"Verificação passou?"}
+  D -- sim --> E["resolve + fecha ticket espelhado"]
+  D -- não --> F{"tentativas < 2 e risco != alto?"}
+  F -- sim --> G["repete a ação uma vez"] --> D
+  F -- não --> H["escala + incidente com checagens que falharam"]
+  C --> I["audit_and_report (status terminal por último)"]
   E --> I
   H --> I
 ```
 
-## Why the invariants matter more than the retries
+## Por que invariantes importam mais que retries
 
-Every fix in this list is a **state invariant**, not a timeout bump:
+Toda correção desta lista é **invariante de estado**, não aumento de timeout:
 
-- an approval can only be consumed once (guarded `UPDATE`), so a retry cannot
-  duplicate a mutation;
-- the audit chain cannot skip or repeat a sequence number (per-tenant lock), so
-  tampering detection stays meaningful;
-- a run's terminal status is written after the audit entry, so `completed` means
-  "the trail is durable";
-- the schema is reconciled on boot, so an upgrade cannot leave the database in a
-  state where a new column silently breaks every insert.
+- uma aprovação só pode ser consumida uma vez (`UPDATE` guardado), então retry não
+  duplica mutação;
+- a cadeia de auditoria não pula nem repete sequência (lock por tenant), então a
+  detecção de adulteração continua fazendo sentido;
+- o status terminal é escrito depois da auditoria, então `completed` significa
+  "trilha durável";
+- o schema é reconciliado no boot, então um upgrade não deixa o banco num estado em
+  que uma coluna nova quebra todo insert.
 
-Retries make failures rarer; invariants make them survivable.
+Retry torna a falha mais rara; invariante torna a falha sobrevivível.
 
-## Chaos knobs available in the demo
+## Botões de caos disponíveis na demo
 
-`POST /sessions/{id}/messages` accepts `fault` ∈ `provider | tool | timeout | validation`.
-The `/demo` page exposes one button per fault, so a reviewer can trigger F3, F4 and
-F11 live without editing configuration.
+`POST /sessions/{id}/messages` aceita `fault` ∈ `provider | tool | timeout | validation`.
+A página `/demo` expõe um botão por falha, então o entrevistador dispara F3, F4 e F11
+ao vivo, sem editar configuração.

@@ -1,97 +1,83 @@
-# Benchmark results
+# Resultados dos benchmarks
 
-Every number below was produced by the command written next to it. Nothing here
-is estimated; where a figure is a projection it says so explicitly.
+Todo número abaixo foi produzido pelo comando escrito ao lado. Nada aqui é estimado;
+quando uma cifra é projeção, está dito explicitamente.
 
-## Machine and configuration
+## Máquina e configuração
 
-| Item | Value |
+| Item | Valor |
 |---|---|
-| Host | Linux workstation, **12 vCPU**, **31 GiB RAM**, shared with other workloads |
-| Orchestration | Docker Compose (Postgres, Redis, sandbox, API, worker, web, Prometheus, Grafana, Tempo, OTel collector) |
-| API | 1 uvicorn process, `AESA_RUN_DISPATCH=queue`, 1 worker container |
+| Host | estação Linux, **12 vCPU**, **31 GiB de RAM**, compartilhada |
+| Orquestração | Docker Compose (Postgres, Redis, sandbox, api, worker, web, Prometheus, Grafana, Tempo, OTel) |
+| API | 1 processo uvicorn, `AESA_RUN_DISPATCH=queue`, 1 container de worker |
 | Worker | `AESA_WORKER_CONCURRENCY=8` |
-| DB pool | `pool_size=10`, `max_overflow=20` per process |
-| LLM | `llm_mode=simulated` (deterministic double) — these numbers measure the **platform**, not a vendor model |
-| Load generator | k6 on the same host (it competes for CPU; a real test uses a separate box) |
-| Commit | `291b854` (post-fix queue run), `3f7285e` (inline + guardrail runs) |
+| Pool do banco | `pool_size=10`, `max_overflow=20` por processo |
+| LLM | `llm_mode=simulated` — mede a **plataforma**, não o modelo |
+| Gerador | k6 no mesmo host (concorre por CPU; teste real usa host separado) |
+| Commit | `291b854` (runs em fila) e `3f7285e` (runs inline) |
 
-Reproduce:
+Reproduzir:
 
 ```bash
 k6 run -e BASE_URL=http://localhost:8080/api/v1 -e STAGE=10 -e DURATION=2m \
   benchmarks/k6/load_mock_llm.js
 ```
 
-## Measured runs
+## Execuções medidas
 
-| # | Mode | Stage | Duration | Iterations | Requests | Req/s | Error rate | p50 | p95 | p99 | Run p95 | Completed | Paused |
+| # | Modo | Carga | Duração | Iterações | Requisições | Req/s | Erro | p50 | p95 | p99 | Run p95 | Completed | Pausados |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | inline, limiter raised | 10 VUs | 2 m | 293 | 1,079 | 9.0 | 0.0% | 11.4 ms | 29.4 ms | 52.1 ms | 1,546 ms | 96.2% | 3.8% |
-| 2 | inline, **default limiter** | 10 VUs | 60 s | 158 | 559 | 9.3 | 14.1% (all 429) | n/a | 27.7 ms | 52.2 ms | 1,051 ms | 96.9% | 3.1% |
-| 3 | queue, **before fixes** | 10 VUs | 2 m | 305 | 1,083 | 9.0 | 0.0% | 13.0 ms | 29.0 ms | 45.1 ms | 1,047 ms | 74.8% | 11.5% |
-| 4 | queue, **after fixes** | 10 VUs | 2 m | 286 | 1,084 | 9.0 | 0.0% | 11.6 ms | 32.6 ms | 54.0 ms | 1,544 ms | 94.1% | 5.9% |
+| 1 | inline, limite alto | 10 VUs | 2 min | 293 | 1 079 | 9,0 | 0,0% | 11,4 ms | 29,4 ms | 52,1 ms | 1 546 ms | 96,2% | 3,8% |
+| 2 | inline, **limite padrão** | 10 VUs | 60 s | 158 | 559 | 9,3 | 14,1% (429) | — | 27,7 ms | 52,2 ms | 1 051 ms | 96,9% | 3,1% |
+| 3 | fila, **antes das correções** | 10 VUs | 2 min | 305 | 1 083 | 9,0 | 0,0% | 13,0 ms | 29,0 ms | 45,1 ms | 1 047 ms | 74,8% | 11,5% |
+| 4 | fila, **depois das correções** | 10 VUs | 2 min | 286 | 1 084 | 9,0 | 0,0% | 11,6 ms | 32,6 ms | 54,0 ms | 1 544 ms | 94,1% | 5,9% |
 
-- **Iterations** = complete support conversations (create session → send message →
-  poll the run to a terminal state). **Run p95** is end-to-end workflow latency and
-  includes the generator's 500 ms polling granularity, so it is an upper bound.
-  **Paused** = runs correctly stopping at `awaiting_approval`.
-- Rows 1–2: `AESA_RUN_DISPATCH=inline` (workflow executes inside the API).
-- Rows 3–4: `AESA_RUN_DISPATCH=queue` with one worker.
+- **Iterações** = conversas completas (criar sessão → enviar mensagem → polling até
+  estado terminal). **Run p95** inclui a granularidade de 500 ms do poll, então é
+  limite superior. **Pausados** = runs parando corretamente em `awaiting_approval`.
+- Linhas 1–2: `AESA_RUN_DISPATCH=inline`. Linhas 3–4: `AESA_RUN_DISPATCH=queue`.
 
-## What each run measured
+## O que cada execução mediu
 
-1. **Inline dispatch, limiter raised** — the platform itself: 10 concurrent
-   workflows sustained 9 req/s and 2.4 workflows/s with 0 errors.
-2. **Default rate limit (120 req/min per principal)** — the guardrail, not the
-   platform, is the first ceiling: 79 of 559 requests were rejected with 429 and
-   those iterations never started. This is intentional product behaviour, but any
-   published figure has to state which limiter was in effect.
-3. **Queue mode before the fixes** — this run *found* two production-grade bugs:
-   the worker executed runs serially, and concurrent audit appends for the same
-   tenant rolled back the caller's session, expiring ORM objects and failing
-   13.8% of runs with `MissingGreenlet`. A third defect (schema drift) appeared
-   immediately before it. All three are described in
-   [docs/bugs.md](../docs/bugs.md) and covered by regression tests.
-4. **Queue mode after the fixes** — 0 run failures, 0 HTTP errors, 94.1%
-   completed, and the remaining 5.9% correctly paused for human approval.
+1. **Inline com limite alto** — a plataforma: 10 workflows concorrentes sustentaram
+   9 req/s e 2,4 workflows/s com zero erro.
+2. **Limite padrão (120 req/min por principal)** — o guardrail, não a plataforma, é o
+   primeiro teto: 79 de 559 requisições receberam 429 e essas iterações nem começaram.
+3. **Fila antes das correções** — esta execução *encontrou* dois defeitos graves:
+   worker serial e contenção de auditoria (13,8% dos runs falhando com
+   `MissingGreenlet`). Um terceiro (schema drift) apareceu logo antes. Todos em
+   [docs/bugs.md](../docs/bugs.md), com teste de regressão.
+4. **Fila depois das correções** — 0 falhas de run, 0 erros HTTP, 94,1% concluídos e
+   5,9% pausados corretamente para aprovação humana.
 
-## Proven capacity
+## Capacidade comprovada
 
-At the authorised 10-VU ceiling, on 12 shared vCPU:
+No teto autorizado de 10 VUs, em 12 vCPU compartilhadas:
 
-- **10 concurrent support sessions**, **~2.4 completed workflows/s**, **9 HTTP req/s**;
-- API latency p95 ≈ 33 ms and p99 ≈ 54 ms while workflows run;
-- zero HTTP errors and zero failed runs once the three defects were fixed.
+- **10 sessões concorrentes**, **~2,4 workflows/s**, **9 req/s**;
+- API p95 ≈ 33 ms e p99 ≈ 54 ms enquanto os workflows rodam;
+- zero erro HTTP e zero run com falha depois das correções.
 
-## Why there is no 4,000-VU row
+## Por que não existe linha de 4.000 VUs
 
-4,000 concurrent sessions is an **engineering target from the brief, not a
-measured result**. This workstation is shared with other workloads, so the
-authorised ceiling for real load was 10 VUs. Publishing a number for 4,000 would
-be fabrication; instead:
+4.000 sessões concorrentes é **meta do briefing, não resultado medido**. A máquina é
+compartilhada e o teto autorizado para carga real foi 10 VUs. Publicar um número para
+4.000 seria fabricação; em vez disso:
 
-- [docs/scalability.md](../docs/scalability.md) derives the *shape* of the curve
-  from the measured per-run cost and states what must change before that target
-  is reachable.
-- The near-term limits are structural and already identified:
-  1. **Audit chain serialisation per tenant** — appends are serialised to keep the
-     hash chain gapless, so one tenant's chain has a single writer. That becomes
-     the bottleneck long before the API does; partitioning the chain
-     (per tenant + period) is the documented fix.
-  2. **Postgres connections** — 30 per process; N API replicas × 30 must stay
-     below `max_connections`, so a pooler (PgBouncer) is required.
-  3. **Single-process API** — scale by replicas behind a load balancer, which
-     requires moving the SSE ring buffer from process memory to Redis (it is
-     in-process today).
+- [docs/scalability.md](../docs/scalability.md) deriva a *forma* da curva a partir do
+  custo por run medido e diz o que precisa mudar;
+- os limites próximos são estruturais e já identificados:
+  1. **serialização da cadeia de auditoria por tenant** (escritor único);
+  2. **conexões do Postgres** (30 por processo → exige PgBouncer);
+  3. **API de processo único** (escala por réplicas, o que exige mover o buffer SSE
+     em processo para o Redis).
 
-## Interpretation for interviews
+## Interpretação para entrevista
 
-- The platform is not the latency source: with a deterministic model the whole
-  workflow (auth → classify → policy → tool → verify → audit) finishes in ~1 s.
-- The interesting engineering is what load *broke*, and that the failures were
-  fixed with invariants (guarded UPDATE, savepoint, advisory lock, additive
-  schema reconciliation) plus regression tests — not with retries and longer
-  timeouts.
-- The honest headline: **10 concurrent sessions proven, 2.4 workflows/s, 0 errors
-  after fixes**; anything above that is a documented plan, not a result.
+- A plataforma não é a fonte de latência: com modelo determinístico o workflow inteiro
+  (auth → classificar → política → ferramenta → verificar → auditar) termina em ~1 s.
+- O interessante é o que a carga **quebrou** e que as correções são invariantes
+  (`UPDATE` guardado, savepoint, advisory lock, reconciliação de schema) com testes —
+  não retries e timeouts maiores.
+- Manchete honesta: **10 sessões concorrentes comprovadas, 2,4 workflows/s, zero erro
+  após as correções**; acima disso é plano documentado, não resultado.

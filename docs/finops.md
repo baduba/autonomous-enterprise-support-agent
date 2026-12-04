@@ -1,84 +1,77 @@
 # FinOps
 
-Cost is a first-class part of the design, not a dashboard bolt-on: every model call
-is attributed, every run reports its own tokens and cost, and the platform refuses
-to spend without limits.
+Custo é parte do desenho, não um painel colado no fim: cada chamada ao modelo é
+atribuída, cada run informa seus tokens e seu custo, e a plataforma se recusa a
+gastar sem limite.
 
-## What is attributed
+## 1. O que é atribuído
 
-| Dimension | Field | Where it is visible |
+| Dimensão | Campo | Onde aparece |
 |---|---|---|
 | Tenant | `llm_usage.tenant_id` | `/finops/summary`, Grafana |
-| User | `llm_usage.user_id` | per-user spend vs monthly budget |
-| Session | `llm_usage.session_id` | session token quota |
-| Run | `llm_usage.run_id` | run detail, `/demo` page |
-| **Stage** | `llm_usage.stage` (`classify`, `decide`, `investigate`, `summarise`) | cost-by-stage table |
-| **Tool** | tool call attribution | cost-by-tool table |
+| Usuário | `llm_usage.user_id` | gasto por usuário vs orçamento mensal |
+| Sessão | `llm_usage.session_id` | quota de tokens por sessão |
+| Run | `llm_usage.run_id` | detalhe do run, página `/demo` |
+| **Etapa** | `llm_usage.stage` (`classify`, `investigate`, `plan`, `compose`) | tabela de custo por etapa |
+| **Ferramenta** | atribuição por tool call | tabela de custo por ferramenta |
+| **Tamanho do prompt** | `llm_usage.prompt_chars` | auditoria de tokens |
 
-`stage` exists because "the agent is expensive" is not actionable; "decide is 71% of
-spend because the prompt carries every tool schema" is.
+`stage` existe porque "o agente está caro" não é acionável; "`plan` é 40% do gasto
+porque carrega o catálogo de ferramentas em toda chamada" é.
 
-## Limits and alerts
+## 2. Limites e alertas
 
-| Control | Setting | Behaviour |
+| Controle | Configuração | Comportamento |
 |---|---|---|
-| Per-user monthly budget | `AESA_BUDGET_USER_USD_MONTH` (5) | Soft stop: the run escalates instead of calling the model |
-| Per-tenant monthly budget | `AESA_BUDGET_TENANT_USD_MONTH` (50) | Same, aggregated per tenant |
-| Soft threshold | `AESA_BUDGET_SOFT_RATIO` (0.8) | `aesa_budget_soft_alert` = 1 at 80%, logged and shown in the UI |
-| Session token quota | `AESA_SESSION_TOKEN_QUOTA` (250 000) | Further model calls in that session are refused with a visible note |
-| Investigation depth | `AESA_MAX_INVESTIGATION_STEPS` (3) | Bounds the autonomous loop, the main driver of runaway spend |
-| Prompt size | `AESA_LLM_MAX_OUTPUT_TOKENS`, tool schema compaction | Caps the completion side |
+| Orçamento mensal por usuário | `AESA_BUDGET_USER_USD_MONTH` (5) | o run escala em vez de chamar o modelo |
+| Orçamento mensal por tenant | `AESA_BUDGET_TENANT_USD_MONTH` (50) | idem, agregado |
+| Limiar macio | `AESA_BUDGET_SOFT_RATIO` (0.8) | `aesa_budget_soft_alert` = 1 em 80%, registrado e visível na UI |
+| Quota de tokens por sessão | `AESA_SESSION_TOKEN_QUOTA` (250 000) | novas chamadas naquela sessão são recusadas com nota visível |
+| Profundidade de investigação | `AESA_MAX_INVESTIGATION_STEPS` (3) | limita o laço autônomo, principal vetor de gasto descontrolado |
+| Tamanho de saída | `AESA_LLM_MAX_OUTPUT_TOKENS` | limita o lado da conclusão |
 
-Tests: `tests/integration/test_finops_budget.py` (4 tests) — attribution by stage,
-soft alert at 80%, quota refusal, projection separation.
+Testes: `tests/integration/test_finops_budget.py` (4) — atribuição por etapa, alerta
+macio em 80%, recusa por quota, separação de projeção.
 
-## Unit economics (the version a hiring manager asks about)
+## 3. Economia unitária (medida neste repositório)
 
-Measured on this repository:
-
-| Metric | Value | Source |
+| Métrica | Valor | Fonte |
 |---|---|---|
-| Tokens per real-LLM case | ~20 000–21 000 | `report-real-adversarial.json`, `report-real-sample12.json` |
-| Tokens for the 24-case real phase | 497 698 (241 812 + 255 886) | same |
-| Tokens for the 84-case simulated run | 66 917 (synthetic accounting) | `report-simulated.json` |
-| Tokens per simulated case | 0 (deterministic double) | `evaluations/report-simulated.json` |
-| Cost per resolved ticket | `cost_usd / resolved runs` | `/finops/summary` → `cost_per_resolved` |
-| Average agent iterations | measured per window | `/finops/summary` → `avg_agent_iterations` |
+| Tokens por caso com LLM real | ~14 000 (casos simples) a ~20 000 (adversário) | `report-real-*.json` |
+| Tokens da fase real (24 casos) | 497 698 | soma dos dois relatórios |
+| Tokens do simulado (84 casos, 344 chamadas) | 66 917 (contabilidade sintética) | `report-simulated.json` |
+| Custo por ticket resolvido | `cost_usd / runs resolvidos` | `/finops/summary` → `cost_per_resolved` |
+| Iterações médias do agente | medido por janela | `/finops/summary` → `avg_agent_iterations` |
 
-### Why the demo reports cost = 0
+### Por que o custo aparece zerado
 
-The real provider is reached through a **CLI console with no per-token billing**
-(subscription plan), so the platform records **real tokens** and a **configured
-rate of 0**. This is deliberate and stated in the UI and in
-[evaluations/RESULTS.md](../evaluations/RESULTS.md): reporting an invented rate
-would produce a fake cost curve. Setting
-`AESA_LLM_CLI_INPUT_USD_PER_MILLION` and `..._OUTPUT...` turns monetary reporting on
-without touching code; the price table for hosted models (`PRICE_TABLE` in
-`aesa_core/finops.py`) is already there for the LiteLLM path.
+O provider real é um **console por assinatura, sem cobrança por token**. A plataforma
+registra **tokens reais** e tarifa **configurada em 0**. Isso é deliberado e está na
+UI e em [auditoria-de-tokens.md](auditoria-de-tokens.md): publicar uma tarifa
+inventada geraria curva de custo falsa. Definir
+`AESA_LLM_CLI_INPUT_USD_PER_MILLION` e `..._OUTPUT...` liga o custo monetário sem
+tocar em código; a tabela de preços de modelos hospedados (`PRICE_TABLE`) já existe
+para o caminho LiteLLM.
 
-### Cost levers, in order of impact
+## 4. Alavancas de custo, por impacto
 
-1. **Fewer decide calls** — the decision prompt is the dominant cost; caching the
-   tool catalogue per session already removes the largest repeated block.
-2. **Smaller tool schemas** — sending every JSON schema on every call is honest but
-   expensive; a per-intent subset is the obvious next step (and is why `stage`
-   attribution exists).
-3. **Cheaper model for classification** — intent is a small, well-bounded task; a
-   small model halves the cost of that stage with no measurable quality loss in the
-   simulated comparison.
-4. **Cap the investigation loop** — already 3 steps; lowering to 2 cuts the tail
-   without affecting the 84-case simulated result.
+1. **Menos chamadas de `plan`** — o prompt de decisão domina o custo; cachear o
+   catálogo por sessão já remove o maior bloco repetido.
+2. **Schemas compactos** — medido: −20% no catálogo, −75% no prompt de classificação.
+3. **Modelo menor para classificação** — tarefa pequena e bem delimitada.
+4. **Limitar a investigação** — já em 3 passos; cair para 2 corta a cauda.
+5. **Parada antecipada quando a evidência basta** — próximo incremento.
 
-## Projections vs measurements
+## 5. Projeção versus medição
 
-`financial_impact()` returns `measured` and `projected` as **separate objects**, and
-the UI never mixes them. Projections carry their assumptions in the payload
-(`assumptions`), so a reviewer can disagree with the arithmetic instead of guessing
-where a number came from.
+`financial_impact()` devolve `measured` e `projected` como **objetos separados**, e a
+UI nunca mistura. Projeções carregam suas premissas no payload (`assumptions`), então
+o interlocutor pode discordar da aritmética em vez de adivinhar de onde veio o número.
 
-## What is not measured
+## 6. O que não está medido
 
-- Real hosted-API pricing (no paid key was used).
-- Savings from human deflection: the demo has no baseline ticket volume, so any
-  "R$ saved" number would be fabricated. The platform reports volume and cost per
-  resolved ticket, which is what a real baseline would be multiplied by.
+- Preço real de API hospedada (nenhuma chave paga foi usada).
+- Economia por deflexão de atendimento humano: a demo não tem volume base de
+  chamados, então qualquer "R$ economizados" seria fabricado. A plataforma reporta
+  volume e custo por ticket resolvido — que é justamente o que uma base real
+  multiplicaria.

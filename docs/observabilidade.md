@@ -47,6 +47,18 @@ Antes dessa correção só a API era raspada: tokens, ferramentas e fila process
 pelo worker **não existiam** no Prometheus, e o alvo do sandbox ficava `down`
 (404). Agora os três alvos ficam `up`.
 
+Duas armadilhas encontradas no caminho, ambas documentadas em
+[bugs.md](bugs.md):
+
+- gauges **globais** aparecem em mais de um processo (api e worker calculam
+  `aesa_concurrent_sessions`); painel deve usar `max()`, nunca somar instâncias;
+- gauge recalculado só "quando um run termina" envelhece: 291 sessões com zero
+  abertas. O worker recalcula ao fim de cada batch.
+
+Verificação real desta página (Prometheus, último ciclo): `runs 30m ≈ 2,8`,
+`tokens por etapa` classify 4 · investigate 392 · plan 989 e
+`aesa_llm_cache_hits_total` = **4** acertos do cache exato em conversas repetidas.
+
 ## AI & FinOps
 
 Tokens de entrada/saída por segundo · tokens por etapa · consumo por modelo · custo

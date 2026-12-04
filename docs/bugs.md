@@ -144,6 +144,10 @@ Testes: `test_scenario_a_vpn_grounded_answer` (follow-up possível),
 | 29 | 22 runs presos em `running` depois dos testes | worker morto no meio deixa o run `running` para sempre: ninguém reivindica e o usuário não recebe resposta | `recover_stale_runs` no boot e a cada 60 s (limiar `AESA_STALE_RUN_SECONDS`) | 2 testes (run velho volta, run vivo/intocado não) |
 | 30 | 12 casos do harness falharam com `AttributeError: 'str' object has no attribute 'get'` | **bug introduzido pela própria otimização**: o marcador de truncamento era uma string dentro de uma lista de mappings | marcador virou `{"_truncated_items": n}` | a suíte de 84 casos pegou na hora |
 | 31 | Timeout do provider HTTP não era respeitado | o timeout só era aplicado quando o provider criava o próprio cliente; cliente injetado trazia o default | `timeout=` por request | `test_timeout_is_retried_and_then_succeeds` |
+| 32 | API não subia: `DuplicateTimeseries: aesa_http_requests_total` | o contador já existia em `telemetry.py` e eu declarei de novo ao instrumentar o middleware | removida a definição duplicada | rebuild + `/metrics` respondendo |
+| 33 | Painéis de RPS e 5xx vazios | o contador `aesa_http_requests_total` existia mas **nunca era incrementado** | incremento no middleware com rótulo `status` | consulta Prometheus retornando série |
+| 34 | Métricas do worker invisíveis e alvo do sandbox `down` | só a API era raspada; worker é outro processo e o sandbox devolvia 404 em `/metrics` | worker expõe `:9101` e entrou no `prometheus.yml`; sandbox ganhou `/metrics` | 4 alvos `up` no Prometheus |
+| 35 | Gauge de sessões concorrentes marcava 291 com zero sessões abertas | só era recalculado quando um run terminava no mesmo processo | recálculo ao fim de cada batch do worker (`refresh_gauges`) | `max(aesa_concurrent_sessions)` = 0 |
 
 O #26 ensina outra coisa: um endpoint de "limpar demo" que apaga histórico
 financeiro é o tipo de atalho que corrompe FinOps. Histórico não é estado.

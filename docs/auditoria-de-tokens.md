@@ -96,7 +96,22 @@ não tem como usar nenhuma ferramenta. Era custo puro.
 | Schemas por intenção (`schemas_for_intent`) — `allowed_tools` continua amplo | catálogo do `plan` cai de 15 para 3–6 ferramentas |
 | Parada antecipada: sem nova chamada de investigação quando a evidência já basta | −91 chamadas de `investigate` no dataset |
 
-### Resultado acumulado (simulado, 84 casos, mesma qualidade)
+### Resultado acumulado — A/B com o kill switch no mesmo código
+
+`AESA_PROMPT_OPTIMIZATIONS=0` reproduz o prompt anterior; `=1` usa as otimizações.
+Mesmo dataset, mesma máquina, mesmo commit:
+
+| | Chamadas | Chars de prompt | Qualidade |
+|---|---|---|---|
+| **OFF** (linha de base) | 344 | 2 556 845 | 84/84 |
+| **ON** (otimizado) | 253 | 1 171 638 | 84/84 |
+| Δ | **−26,5%** | **−54,2%** | igual |
+
+O valor de OFF é **idêntico** à medição original feita antes de qualquer otimização,
+o que valida o kill switch como instrumento de comparação (e não só como botão de
+emergência).
+
+### Detalhe por etapa (simulado, 84 casos)
 
 | Etapa | Chamadas (base → agora) | Chars/chamada (base → agora) | Δ chars |
 |---|---|---|---|

@@ -419,12 +419,20 @@ async def observability_overview(
         settings=request.app.state.settings,
     )
     router_snapshot = request.app.state.orchestrator.router.circuit_snapshot()
-    queue_depth = 0
-    if request.app.state.redis is not None:
-        try:
-            queue_depth = int(await request.app.state.redis.llen("aesa:runs"))
-        except Exception:  # noqa: BLE001
-            queue_depth = 0
+    # Fila de verdade é o status no Postgres. A lista `aesa:runs` no Redis é só um
+    # sinal de "acorde" e já chegou a ter 1.075 ids com a fila vazia.
+    queue_depth = int(
+        (
+            await session.execute(
+                select(func.count())
+                .select_from(WorkflowRun)
+                .where(
+                    WorkflowRun.tenant_id == principal.tenant_id,
+                    WorkflowRun.status == "queued",
+                )
+            )
+        ).scalar_one()
+    )
     return {
         "dashboard": dashboard,
         "finops": finops,

@@ -98,6 +98,7 @@ class Settings(BaseSettings):
     # A single worker used to execute one run at a time, which capped throughput at
     # a few runs per second no matter how many API replicas existed.
     worker_concurrency: int = 8
+    worker_metrics_port: int = 9101
     # A run left `running` for longer than this is considered abandoned (worker
     # died mid-flight) and is requeued by the sweeper.
     stale_run_seconds: int = 900

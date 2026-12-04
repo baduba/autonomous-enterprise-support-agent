@@ -29,8 +29,8 @@ POLICY_DECISIONS = Counter(
 LLM_REQUESTS = Counter(
     "aesa_llm_requests_total", "LLM calls", ["provider", "model", "simulated", "cached"]
 )
-LLM_TOKENS = Counter("aesa_llm_tokens_total", "LLM tokens", ["model", "direction"])
-LLM_COST = Counter("aesa_llm_cost_usd_total", "LLM cost in USD", ["model"])
+LLM_TOKENS = Counter("aesa_llm_tokens_total", "LLM tokens", ["model", "direction", "stage"])
+LLM_COST = Counter("aesa_llm_cost_usd_total", "LLM cost in USD", ["model", "stage"])
 LLM_LATENCY = Histogram(
     "aesa_llm_latency_seconds",
     "LLM call latency",
@@ -55,6 +55,10 @@ QUEUE_WAIT = Histogram(
     buckets=(0.1, 0.5, 1, 2, 5, 10, 30, 60, 120),
 )
 LIMIT_BLOCKS = Counter("aesa_limit_blocks_total", "Requests blocked by a hard limit", ["scope"])
+SSE_CONNECTIONS = Gauge("aesa_sse_connections", "SSE streams currently open")
+PROVIDER_FAILURES = Counter(
+    "aesa_provider_failures_total", "Provider failures that triggered fallback", ["provider"]
+)
 CIRCUIT_STATE = Gauge(
     "aesa_llm_circuit_open", "Circuit breaker state per provider (1 = open)", ["provider"]
 )

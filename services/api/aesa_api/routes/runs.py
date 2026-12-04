@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from aesa_core.models import Approval, RunStep, ToolCall, WorkflowRun
 from aesa_core.schemas import ApprovalOut, RunOut, StepOut, ToolCallOut
 from aesa_core.security import Principal, has_permission
+from aesa_core.telemetry import SSE_CONNECTIONS
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
@@ -146,29 +147,35 @@ async def stream_events(
         yield "retry: 2000\n\n"
         cursor = start_seq
         idle_cycles = 0
-        while True:
-            if await request.is_disconnected():
-                return
-            emitted = False
-            async for event in bus.subscribe(run.id, cursor):
-                emitted = True
-                cursor = event.seq
-                yield _format_sse(event)
-                if event.type in {"run.completed", "run.failed"}:
+        SSE_CONNECTIONS.inc()
+        try:
+            while True:
+                if await request.is_disconnected():
                     return
-            async with request.app.state.db.session() as check:
-                current = await check.get(WorkflowRun, run.id)
-            if (
-                current is not None
-                and current.status in FINAL_STATES | PAUSED_STATES
-                and (not emitted or current.status in PAUSED_STATES)
-            ):
-                return
-            idle_cycles += 1
-            if idle_cycles > 150:  # ~5 minutes of keepalives
-                return
-            yield ": keepalive\n\n"
-            await asyncio.sleep(2)
+                emitted = False
+                async for event in bus.subscribe(run.id, cursor):
+                    emitted = True
+                    cursor = event.seq
+                    yield _format_sse(event)
+                    if event.type in {"run.completed", "run.failed"}:
+                        return
+                async with request.app.state.db.session() as check:
+                    current = await check.get(WorkflowRun, run.id)
+                if (
+                    current is not None
+                    and current.status in FINAL_STATES | PAUSED_STATES
+                    and (not emitted or current.status in PAUSED_STATES)
+                ):
+                    return
+                idle_cycles += 1
+                if idle_cycles > 150:  # ~5 minutos de keepalive
+                    return
+                yield ": keepalive\n\n"
+                await asyncio.sleep(2)
+        finally:
+            # Fecha junto com o stream: métrica de conexões abertas precisa refletir
+            # desconexão do cliente, não só o fim do run.
+            SSE_CONNECTIONS.dec()
 
     return StreamingResponse(
         generator(),

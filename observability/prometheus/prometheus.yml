@@ -14,6 +14,14 @@ scrape_configs:
       - targets: ["api:8080"]
         labels:
           service: aesa-api
+  # O worker é um processo separado: sem job próprio, métricas de fila, worker e
+  # inferência executada por ele não existem no Prometheus.
+  - job_name: aesa-worker
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["worker:9101"]
+        labels:
+          service: aesa-worker
   - job_name: aesa-sandbox
     metrics_path: /metrics
     static_configs:

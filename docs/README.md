@@ -3,6 +3,7 @@
 | Documento | O que responde |
 |---|---|
 | [architecture.md](architecture.md) | Como os serviços se encaixam, o workflow de 12 estados, a máquina de estados da aprovação, modelo de escala e limitações |
+| [observabilidade.md](observabilidade.md) | Os quatro dashboards, por que worker e sandbox têm endpoint próprio e como achar o gargalo |
 | [fase-3-status.md](fase-3-status.md) | Status requisito a requisito da fase 3, com o que está medido, parcial e bloqueado |
 | [harness.md](harness.md) | Como a avaliação funciona: datasets, modos, métricas exatas, relatório, armadilhas |
 | [auditoria-de-tokens.md](auditoria-de-tokens.md) | Onde os tokens são gastos (medido por etapa), o que já foi reduzido (−20% mensurado) e o plano para 70% |

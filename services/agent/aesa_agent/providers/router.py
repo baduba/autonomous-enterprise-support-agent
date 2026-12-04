@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from aesa_core.config import Settings
+from aesa_core.telemetry import PROVIDER_FAILURES
 
 from .base import DecisionContext, LLMProvider, LLMReply, ProviderError
 from .cli_chat import CliChatProvider
@@ -178,6 +179,7 @@ class LLMRouter:
                 )
             except ProviderError as exc:
                 breaker.record_failure()
+                PROVIDER_FAILURES.labels(provider=provider.name).inc()
                 notes.append(f"provider_failed:{provider_key}:{str(exc)[:120]}")
                 chain.append(f"{provider_key}:failed")
                 continue

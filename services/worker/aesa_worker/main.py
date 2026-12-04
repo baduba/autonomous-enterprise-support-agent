@@ -12,7 +12,8 @@ from aesa_core.db import Database
 from aesa_core.events import build_event_bus
 from aesa_core.models import WorkflowRun
 from aesa_core.search import build_search_index
-from aesa_core.telemetry import RECOVERED_RUNS, WORKER_ACTIVE
+from aesa_core.telemetry import QUEUE_WAIT, RECOVERED_RUNS, WORKER_ACTIVE
+from aesa_core.timeutil import ensure_utc
 from sqlalchemy import select, text, update
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -53,12 +54,14 @@ async def consume_once(settings, db: Database, orchestrator: AgentOrchestrator) 
     async def execute(run_id: str) -> None:
         async with semaphore:
             WORKER_ACTIVE.inc()
+            started = time.perf_counter()
             try:
                 await orchestrator.start_run(run_id)
             except Exception:  # noqa: BLE001 - one bad run must not stop the worker
                 logger.exception("run %s failed inside the worker loop", run_id)
             finally:
                 WORKER_ACTIVE.dec()
+                await _observe_queue_wait(settings, db, run_id, started)
 
     await asyncio.gather(*(execute(run_id) for run_id in run_ids))
     return len(run_ids)
@@ -90,6 +93,23 @@ async def recover_stale_runs(settings, db: Database) -> int:
     return len(recovered)
 
 
+async def _observe_queue_wait(settings, db: Database, run_id: str, started: float) -> None:
+    """Espera em fila = tempo entre o enfileiramento e o início do processamento."""
+    try:
+        async with db.session() as session:
+            row = (
+                await session.execute(
+                    select(WorkflowRun.started_at).where(WorkflowRun.id == run_id)
+                )
+            ).scalar_one_or_none()
+        if row is not None:
+            waited = (datetime.now(UTC) - ensure_utc(row)).total_seconds()
+            if waited >= 0:
+                QUEUE_WAIT.observe(min(waited, 300))
+    except Exception:  # noqa: BLE001 - métrica nunca derruba o worker
+        return
+
+
 async def wait_for_work(settings, db: Database) -> int:
     """Block until a wake signal arrives or the poll interval elapses."""
     redis_url = settings.redis_url
@@ -109,8 +129,23 @@ async def wait_for_work(settings, db: Database) -> int:
     return 0
 
 
+def _start_metrics_server(settings) -> None:
+    """O worker é outro processo: sem endpoint próprio, as métricas dele (LLM,
+    ferramentas, fila) nunca chegam ao Prometheus, que só raspa a API."""
+    if not settings.metrics_enabled:
+        return
+    try:
+        from prometheus_client import start_http_server
+
+        start_http_server(settings.worker_metrics_port)
+        logger.info("worker metrics on :%s", settings.worker_metrics_port)
+    except Exception as exc:  # noqa: BLE001 - métrica nunca impede o trabalho
+        logger.warning("worker metrics disabled (%s)", exc)
+
+
 async def main() -> None:
     settings = get_settings()
+    _start_metrics_server(settings)
     if settings.run_dispatch != "queue":
         logger.warning(
             "AESA_RUN_DISPATCH=%s; worker will idle. Set it to 'queue' to process runs here.",

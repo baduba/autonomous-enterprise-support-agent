@@ -449,10 +449,15 @@ class AgentOrchestrator:
             simulated=str(usage.simulated).lower(),
             cached=str(usage.cached).lower(),
         ).inc()
-        LLM_TOKENS.labels(model=usage.model, direction="prompt").inc(usage.prompt_tokens)
-        LLM_TOKENS.labels(model=usage.model, direction="completion").inc(usage.completion_tokens)
-        if usage.cost_usd:
-            LLM_COST.labels(model=usage.model).inc(usage.cost_usd)
+        LLM_TOKENS.labels(model=usage.model, direction="prompt", stage=stage).inc(
+            usage.prompt_tokens
+        )
+        LLM_TOKENS.labels(model=usage.model, direction="completion", stage=stage).inc(
+            usage.completion_tokens
+        )
+        # Sempre incrementa (mesmo 0) para a série existir: um painel vazio é
+        # ambíguo entre "custo zero" e "métrica quebrada".
+        LLM_COST.labels(model=usage.model, stage=stage).inc(usage.cost_usd)
 
     async def _step(
         self,

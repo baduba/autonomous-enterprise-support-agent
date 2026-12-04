@@ -98,6 +98,9 @@ services:
     environment:
       <<: *api-env
       AESA_RUN_DISPATCH: ${AESA_RUN_DISPATCH:-queue}
+      AESA_WORKER_METRICS_PORT: "9101"
+    expose:
+      - "9101"
     depends_on:
       api:
         condition: service_healthy

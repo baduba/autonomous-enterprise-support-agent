@@ -7,7 +7,7 @@ from typing import Any
 
 from aesa_core.config import Settings, get_settings
 from aesa_core.db import Database
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
@@ -886,6 +886,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def readyz(request: Request):
         ok = await request.app.state.db.ping()
         return {"status": "ok" if ok else "degraded", "database": ok}
+
+    @app.get("/metrics")
+    async def metrics():
+        """O Prometheus raspa o sandbox também: sem isso o alvo fica 'down' e o
+        tempo de resposta do alvo (o sistema que o agente opera) desaparece."""
+        from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+
+        return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     return app
 

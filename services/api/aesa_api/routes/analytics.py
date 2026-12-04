@@ -601,8 +601,7 @@ async def ops_runtime(
             "queue": "SELECT count(*) FROM workflow_runs por status (este tenant)",
             "queue_wait": "started_at - queued_at das últimas 200 execuções",
             "workers": (
-                "aesa:worker:* (heartbeat de 90s por processo) e "
-                "aesa:lease:* (execuções ativas)"
+                "aesa:worker:* (heartbeat de 90s por processo) e aesa:lease:* (execuções ativas)"
             ),
             "dlq": "aesa:dlq no Redis, filtrada por tenant",
             "circuits": "estado em memória do router desta réplica",

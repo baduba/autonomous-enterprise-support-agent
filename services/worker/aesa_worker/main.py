@@ -171,9 +171,7 @@ async def _heartbeat(settings) -> None:
 
         client = aioredis.from_url(settings.redis_url, decode_responses=True)
         try:
-            await client.set(
-                f"aesa:worker:{settings.worker_id}", str(int(time.time())), ex=90
-            )
+            await client.set(f"aesa:worker:{settings.worker_id}", str(int(time.time())), ex=90)
         finally:
             await client.aclose()
 

@@ -1290,6 +1290,10 @@ class AgentOrchestrator:
                         "status": outcome,
                         "outcome": outcome,
                         "duration_ms": int(duration * 1000),
+                        # Persisted so the UI and the evaluation harness report the
+                        # same real numbers the audit entry recorded.
+                        "tokens": int(usage[0]) + int(usage[1]),
+                        "cost_usd": float(usage[2]),
                         "notes": [*current.get("notes", []), "audit written"],
                     },
                     f"run finished as {outcome}",

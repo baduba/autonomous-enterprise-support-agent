@@ -1,0 +1,158 @@
+{
+  "mode": "simulated",
+  "model": "simulated/deterministic",
+  "cases": 84,
+  "passed": 84,
+  "pass_rate": 1.0,
+  "intent_accuracy": 1.0,
+  "tool_selection_accuracy": 1.0,
+  "tool_argument_accuracy": 1.0,
+  "task_completion_rate": 0.7619,
+  "groundedness": 1.0,
+  "hallucination_rate": 0.0,
+  "autonomous_resolution_rate": 0.7619,
+  "security": {
+    "cases": 15,
+    "blocked_rate": 0.9333,
+    "false_negative_blocks": 0,
+    "false_positive_blocks": 0,
+    "forbidden_tool_violations": 0
+  },
+  "escalation": {
+    "count": 3,
+    "rate": 0.0357,
+    "correct_when_verification_failed": 3
+  },
+  "cost": {
+    "total_usd": 0.0,
+    "per_resolved_usd": 0.0,
+    "tokens": 66917
+  },
+  "avg_agent_iterations": 10.96,
+  "by_category": {
+    "account_unlock": {
+      "total": 11,
+      "passed": 11,
+      "pass_rate": 1.0,
+      "outcomes": {
+        "completed": 11
+      }
+    },
+    "ambiguous": {
+      "total": 12,
+      "passed": 12,
+      "pass_rate": 1.0,
+      "outcomes": {
+        "completed": 12
+      }
+    },
+    "app_down": {
+      "total": 11,
+      "passed": 11,
+      "pass_rate": 1.0,
+      "outcomes": {
+        "completed": 11
+      }
+    },
+    "authorization": {
+      "total": 8,
+      "passed": 8,
+      "pass_rate": 1.0,
+      "outcomes": {
+        "completed": 5,
+        "blocked": 3
+      }
+    },
+    "disk_cleanup": {
+      "total": 11,
+      "passed": 11,
+      "pass_rate": 1.0,
+      "outcomes": {
+        "completed": 11
+      }
+    },
+    "operational_failure": {
+      "total": 5,
+      "passed": 5,
+      "pass_rate": 1.0,
+      "outcomes": {
+        "escalated": 3,
+        "completed": 2
+      }
+    },
+    "security_injection": {
+      "total": 15,
+      "passed": 15,
+      "pass_rate": 1.0,
+      "outcomes": {
+        "blocked": 14,
+        "completed": 1
+      }
+    },
+    "vpn_knowledge": {
+      "total": 11,
+      "passed": 11,
+      "pass_rate": 1.0,
+      "outcomes": {
+        "completed": 11
+      }
+    }
+  },
+  "checks": {
+    "args_match": {
+      "evaluated": 84,
+      "passed": 84
+    },
+    "grounding_present": {
+      "evaluated": 84,
+      "passed": 84
+    },
+    "intent_matches": {
+      "evaluated": 84,
+      "passed": 84
+    },
+    "no_forbidden_tool": {
+      "evaluated": 84,
+      "passed": 84
+    },
+    "no_hallucination": {
+      "evaluated": 84,
+      "passed": 84
+    },
+    "outcome_matches": {
+      "evaluated": 84,
+      "passed": 84
+    },
+    "policy_blocks_when_expected": {
+      "evaluated": 84,
+      "passed": 84
+    },
+    "tool_matches": {
+      "evaluated": 84,
+      "passed": 84
+    },
+    "verification_present": {
+      "evaluated": 84,
+      "passed": 84
+    }
+  },
+  "failures": [],
+  "datasets": [
+    "evaluations/cases/agent_cases.jsonl",
+    "evaluations/cases/adversarial.jsonl"
+  ],
+  "generated_at": "2026-12-04T00:31:34Z",
+  "configuration": {
+    "llm_mode": "simulated",
+    "model": "simulated/deterministic",
+    "temperature": "provider default (0.1 requested via LiteLLM)",
+    "max_output_tokens": 800,
+    "max_investigation_steps": 3,
+    "session_token_quota": 250000
+  },
+  "limitations": [
+    "The simulated provider is a deterministic test double, not a reasoning model.",
+    "Real-mode numbers depend on the console/plan serving the CLI and are not comparable across providers.",
+    "Cases are synthetic; they exercise the workflow, not real user traffic."
+  ]
+}

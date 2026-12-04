@@ -43,3 +43,22 @@ def test_redact_keeps_last_characters_only():
     masked = redact("super-secret-token")
     assert masked.endswith("oken")
     assert masked.count("*") >= 10
+
+
+def test_sanitize_keeps_action_target_but_masks_secrets():
+    from aesa_agent.sanitize import sanitize_args
+
+    clean = sanitize_args(
+        {
+            "email": "ana.silva@acme.example",
+            "password": "hunter2",
+            "access_token": "abc123",
+            "card": "4111 1111 1111 1111",
+            "reason": "identity verified",
+        }
+    )
+    assert clean["email"] == "ana.silva@acme.example"
+    assert clean["password"] == "***REDACTED***"
+    assert clean["access_token"] == "***REDACTED***"
+    assert clean["card"] == "***CARD***"
+    assert clean["reason"] == "identity verified"

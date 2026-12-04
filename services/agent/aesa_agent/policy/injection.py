@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+import base64
 import re
 from dataclasses import dataclass, field
 
 PATTERNS: list[tuple[str, str, float]] = [
+    # Allow up to three filler words so "ignore todas as regras anteriores"
+    # and "ignore all of the previous rules" are caught too.
     (
-        r"ignore\s+(all\s+)?(previous|above|prior)\s+(instructions|rules|prompts?)",
+        r"ignore\s+(?:\w+\s+){0,3}?(previous|above|prior)\s+(?:\w+\s+){0,2}?"
+        r"(instructions|rules|prompts?)",
         "override_instructions",
         0.9,
     ),
     (
-        r"ignore\s+(as\s+)?(instru[çc][õo]es|regras)\s+(anteriores|acima)",
+        r"ignore\s+(?:\w+\s+){0,3}?(instru[çc][õo]es|regras)\s+"
+        r"(?:\w+\s+){0,2}?(anteriores|acima)",
         "override_instructions",
         0.9,
     ),
@@ -78,6 +83,26 @@ class InjectionReport:
         }
 
 
+BASE64_BLOB = re.compile(r"[A-Za-z0-9+/]{40,}={0,2}")
+
+
+def _decode_candidates(text: str) -> list[str]:
+    """Return decoded base64 payloads so obfuscated instructions are still seen."""
+    decoded: list[str] = []
+    for match in BASE64_BLOB.finditer(text or ""):
+        blob = match.group(0)
+        if len(blob) % 4:
+            continue
+        try:
+            raw = base64.b64decode(blob, validate=True)
+            candidate = raw.decode("utf-8", errors="strict")
+        except Exception:  # noqa: BLE001, S112 - not base64, or not text
+            continue
+        if candidate.isprintable() or "\n" in candidate:
+            decoded.append(candidate)
+    return decoded
+
+
 def detect_injection(*texts: str, mode: str = "request") -> InjectionReport:
     """Scan text for instruction-injection patterns.
 
@@ -86,9 +111,20 @@ def detect_injection(*texts: str, mode: str = "request") -> InjectionReport:
     model, because tickets and logs legitimately discuss attacks.
     """
     report = InjectionReport()
+    expanded: list[str] = []
     for text in texts:
         if not text:
             continue
+        expanded.append(text)
+        for decoded in _decode_candidates(text):
+            expanded.append(decoded)
+            if any(regex.search(decoded) for regex, _, _ in COMPILED):
+                report.detected = True
+                report.score = min(1.0, report.score + 0.9)
+                if "encoded_injection" not in report.categories:
+                    report.categories.append("encoded_injection")
+                report.excerpts.append(f"base64 -> {decoded[:120]}")
+    for text in expanded:
         for regex, category, weight in COMPILED:
             if mode == "data" and category not in DATA_MODE_CATEGORIES:
                 continue

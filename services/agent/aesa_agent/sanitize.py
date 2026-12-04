@@ -36,8 +36,10 @@ def redact_value(value: Any) -> Any:
     if isinstance(value, list):
         return [redact_value(item) for item in value]
     if isinstance(value, str):
-        masked = EMAIL.sub(lambda m: f"{m.group(1)[:2]}***@{m.group(2)}", value)
-        return CARD.sub("***CARD***", masked)
+        # E-mail addresses identify the *target* of an action, so they stay in the
+        # audit trail: without them the record cannot be investigated. Secrets and
+        # card-like numbers are still masked.
+        return CARD.sub("***CARD***", value)
     return value
 
 

@@ -74,6 +74,9 @@ class Settings(BaseSettings):
     metrics_enabled: bool = True
 
     run_dispatch: str = "inline"  # inline | queue
+    # A single worker used to execute one run at a time, which capped throughput at
+    # a few runs per second no matter how many API replicas existed.
+    worker_concurrency: int = 8
     rate_limit_requests: int = 120
     rate_limit_window_seconds: int = 60
     max_agent_iterations: int = 8

@@ -1,17 +1,33 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import AuditEntry
 
 GENESIS = "0" * 64
+
+# One chain per tenant means appends must be serialised, otherwise two workers
+# compute the same `seq`, one loses the unique constraint and -- worse -- the
+# retry used to roll back the caller's whole session, expiring every ORM object
+# the workflow was still holding (surfacing later as MissingGreenlet).
+_TENANT_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
+
+
+def _tenant_lock(tenant_id: str) -> asyncio.Lock:
+    """Per-tenant lock, scoped to the running event loop to survive test loops."""
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:  # pragma: no cover - defensive, always called in a task
+        loop_id = 0
+    return _TENANT_LOCKS.setdefault((loop_id, tenant_id), asyncio.Lock())
 
 
 def iso_utc(value: datetime) -> str:
@@ -63,6 +79,21 @@ class AuditLog:
     def __init__(self, session: AsyncSession):
         self.session = session
 
+    async def _lock_chain(self, tenant_id: str) -> None:
+        """Postgres: hold a transaction-scoped advisory lock for the tenant chain.
+
+        Released by the commit at the end of `append`, so the lock only covers the
+        read-compute-insert window. SQLite and other dialects fall back to the
+        in-process lock, which is enough for tests and single-process dev.
+        """
+        bind = self.session.get_bind()
+        dialect = getattr(getattr(bind, "dialect", None), "name", "")
+        if dialect == "postgresql":
+            await self.session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:tenant))"),
+                {"tenant": tenant_id},
+            )
+
     async def append(
         self,
         *,
@@ -75,6 +106,29 @@ class AuditLog:
         payload: dict[str, Any] | None = None,
     ) -> AuditEntry:
         payload = payload or {}
+        async with _tenant_lock(tenant_id):
+            await self._lock_chain(tenant_id)
+            return await self._append_locked(
+                tenant_id=tenant_id,
+                action=action,
+                actor_id=actor_id,
+                actor_role=actor_role,
+                resource=resource,
+                decision=decision,
+                payload=payload,
+            )
+
+    async def _append_locked(
+        self,
+        *,
+        tenant_id: str,
+        action: str,
+        actor_id: str | None,
+        actor_role: str,
+        resource: str,
+        decision: str,
+        payload: dict[str, Any],
+    ) -> AuditEntry:
         for attempt in range(4):
             last = (
                 await self.session.execute(
@@ -110,14 +164,16 @@ class AuditLog:
                 ),
                 created_at=created_at,
             )
-            self.session.add(entry)
             try:
+                # Savepoint, so a lost race cannot expire objects the caller holds.
+                async with self.session.begin_nested():
+                    self.session.add(entry)
                 await self.session.commit()
                 return entry
             except IntegrityError:
-                await self.session.rollback()
                 if attempt == 3:
                     raise
+                await asyncio.sleep(0)  # let the winning appender commit
         raise RuntimeError("unreachable")
 
 

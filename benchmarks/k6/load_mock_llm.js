@@ -1,11 +1,16 @@
 // Load profile against the SIMULATED LLM provider, so the numbers measure the
 // platform (API, orchestration, DB, sandbox) rather than vendor latency.
 //
-//   k6 run -e STAGE=100 benchmarks/k6/load_mock_llm.js
+//   k6 run -e STAGE=10 -e DURATION=2m benchmarks/k6/load_mock_llm.js
 //
 // Stages are explicit so every published number can be tied to a command and a
 // duration. Only the numbers actually printed by a run may be reported.
+//
+// Each VU authenticates as its own seeded user: the API rate limit is per
+// principal, so a single shared token would measure the guardrail instead of the
+// platform. See benchmarks/RESULTS.md for both measurements.
 import http from "k6/http";
+import exec from "k6/execution";
 import { check, sleep } from "k6";
 import { Trend, Rate, Counter } from "k6/metrics";
 
@@ -13,14 +18,45 @@ const BASE = __ENV.BASE_URL || "http://localhost:8080/api/v1";
 const PASSWORD = __ENV.DEMO_PASSWORD || "demo-only-ChangeMe1";
 const STAGE = __ENV.STAGE || "10";
 const DURATION = __ENV.DURATION || "2m";
+const POLL_MS = Number(__ENV.POLL_MS || "500");
+const POLL_TIMEOUT_MS = Number(__ENV.POLL_TIMEOUT_MS || "30000");
+const USERS = (
+  __ENV.USERS ||
+  "ana.silva,joao.pereira,bruno.costa,carla.souza,diego.lima,elisa.rocha"
+)
+  .split(",")
+  .map((name) => `${name.trim()}@acme.example`);
 
 const stageProfiles = {
   10: [{ duration: DURATION, target: 10 }],
-  100: [{ duration: "1m", target: 50 }, { duration: DURATION, target: 100 }],
-  500: [{ duration: "2m", target: 200 }, { duration: DURATION, target: 500 }],
-  1000: [{ duration: "3m", target: 500 }, { duration: DURATION, target: 1000 }],
-  2000: [{ duration: "4m", target: 1000 }, { duration: DURATION, target: 2000 }],
-  4000: [{ duration: "5m", target: 2000 }, { duration: DURATION, target: 4000 }],
+  50: [
+    { duration: "1m", target: 25 },
+    { duration: DURATION, target: 50 },
+  ],
+  100: [
+    { duration: "1m", target: 50 },
+    { duration: DURATION, target: 100 },
+  ],
+  250: [
+    { duration: "2m", target: 125 },
+    { duration: DURATION, target: 250 },
+  ],
+  500: [
+    { duration: "2m", target: 200 },
+    { duration: DURATION, target: 500 },
+  ],
+  1000: [
+    { duration: "3m", target: 500 },
+    { duration: DURATION, target: 1000 },
+  ],
+  2000: [
+    { duration: "4m", target: 1000 },
+    { duration: DURATION, target: 2000 },
+  ],
+  4000: [
+    { duration: "5m", target: 2000 },
+    { duration: DURATION, target: 4000 },
+  ],
 };
 
 export const options = {
@@ -44,25 +80,50 @@ export const options = {
 const runLatency = new Trend("aesa_run_latency_ms", true);
 const runCompleted = new Rate("aesa_run_completed");
 const runFailed = new Rate("aesa_run_failed");
-const tokensSeen = new Counter("aesa_tokens_seen");
+const runPaused = new Rate("aesa_run_paused");
+const rateLimited = new Counter("aesa_rate_limited");
 
-export function setup() {
-  const login = http.post(
+const SETTLED = ["completed", "escalated", "failed", "blocked", "awaiting_approval"];
+
+function login(email) {
+  const response = http.post(
     `${BASE}/auth/login`,
-    JSON.stringify({ email: "bruno.costa@acme.example", password: PASSWORD }),
-    { headers: { "Content-Type": "application/json" } },
+    JSON.stringify({ email, password: PASSWORD }),
+    { headers: { "Content-Type": "application/json" }, tags: { name: "auth_login" } },
   );
-  check(login, { "login ok": (r) => r.status === 200 });
-  return { token: login.json("access_token") };
+  check(response, { "login ok": (r) => r.status === 200 });
+  return response.status === 200 ? response.json("access_token") : null;
 }
 
-export default function (data) {
-  const headers = {
-    "Content-Type": "application/json",
-    Authorization: `Bearer ${data.token}`,
-  };
+// VU-scoped token: one login per VU lifetime, not per iteration.
+let vuToken = null;
 
-  const session = http.post(`${BASE}/sessions`, JSON.stringify({ title: "k6 load" }), { headers });
+export function setup() {
+  // Fail fast on a broken stack instead of producing minutes of noise.
+  const token = login(USERS[0]);
+  if (!token) throw new Error("cannot authenticate the load generator");
+  return { ok: true };
+}
+
+export default function () {
+  if (vuToken === null) {
+    vuToken = login(USERS[(exec.vu.idInTest - 1) % USERS.length]);
+  }
+  if (!vuToken) {
+    runFailed.add(1);
+    return;
+  }
+  const headers = { "Content-Type": "application/json", Authorization: `Bearer ${vuToken}` };
+
+  const session = http.post(`${BASE}/sessions`, JSON.stringify({ title: "k6 load" }), {
+    headers,
+    tags: { name: "session_create" },
+  });
+  if (session.status === 429) {
+    rateLimited.add(1);
+    sleep(1);
+    return;
+  }
   if (session.status !== 201) {
     runFailed.add(1);
     return;
@@ -77,8 +138,13 @@ export default function (data) {
   const message = http.post(
     `${BASE}/sessions/${sessionId}/messages`,
     JSON.stringify({ content: prompts[Math.floor(Math.random() * prompts.length)] }),
-    { headers },
+    { headers, tags: { name: "message_create" } },
   );
+  if (message.status === 429) {
+    rateLimited.add(1);
+    sleep(1);
+    return;
+  }
   if (message.status !== 202) {
     runFailed.add(1);
     return;
@@ -87,48 +153,47 @@ export default function (data) {
 
   const started = Date.now();
   let status = "queued";
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    sleep(0.25);
-    const detail = http.get(`${BASE}/runs/${runId}`, { headers });
+  while (Date.now() - started < POLL_TIMEOUT_MS) {
+    sleep(POLL_MS / 1000);
+    const detail = http.get(`${BASE}/runs/${runId}`, { headers, tags: { name: "run_poll" } });
+    if (detail.status === 429) {
+      rateLimited.add(1);
+      continue;
+    }
     if (detail.status !== 200) continue;
     status = detail.json("run.status");
-    if (["completed", "escalated", "failed", "blocked", "awaiting_approval"].includes(status)) {
-      break;
-    }
+    if (SETTLED.includes(status)) break;
   }
   runLatency.add(Date.now() - started);
   runCompleted.add(status === "completed");
   runFailed.add(status === "failed");
+  runPaused.add(status === "awaiting_approval");
 
-  const metrics = http.get(`${BASE.replace("/api/v1", "")}/metrics`);
-  if (metrics.status === 200) {
-    const match = metrics.body.match(/aesa_llm_tokens_total\{[^}]*\}\s+(\d+)/);
-    if (match) tokensSeen.add(Number(match[1]));
-  }
   sleep(1);
 }
 
 export function handleSummary(data) {
+  const metric = (name, key) => (data.metrics[name] ? data.metrics[name].values[key] : null);
   const summary = {
     stage: STAGE,
     duration: DURATION,
-    vus_max: data.metrics.vus_max ? data.metrics.vus_max.values.max : null,
-    iterations: data.metrics.iterations ? data.metrics.iterations.values.count : null,
-    http_req_duration_p95: data.metrics.http_req_duration
-      ? data.metrics.http_req_duration.values["p(95)"]
-      : null,
-    http_req_failed_rate: data.metrics.http_req_failed
-      ? data.metrics.http_req_failed.values.rate
-      : null,
-    run_latency_p95: data.metrics.aesa_run_latency_ms
-      ? data.metrics.aesa_run_latency_ms.values["p(95)"]
-      : null,
-    run_completed_rate: data.metrics.aesa_run_completed
-      ? data.metrics.aesa_run_completed.values.rate
-      : null,
+    poll_ms: POLL_MS,
+    vus_max: metric("vus_max", "max"),
+    iterations: metric("iterations", "count"),
+    requests: metric("http_reqs", "count"),
+    http_req_duration_p50: metric("http_req_duration", "p(50)"),
+    http_req_duration_p95: metric("http_req_duration", "p(95)"),
+    http_req_duration_p99: metric("http_req_duration", "p(99)"),
+    http_req_failed_rate: metric("http_req_failed", "rate"),
+    run_latency_p95: metric("aesa_run_latency_ms", "p(95)"),
+    run_completed_rate: metric("aesa_run_completed", "rate"),
+    run_failed_rate: metric("aesa_run_failed", "rate"),
+    run_paused_rate: metric("aesa_run_paused", "rate"),
+    rate_limited: metric("aesa_rate_limited", "count"),
   };
+  const path = __ENV.SUMMARY_PATH || "benchmarks/results/last-run.json";
   return {
     stdout: JSON.stringify(summary, null, 2) + "\n",
-    "benchmarks/results/last-run.json": JSON.stringify(summary, null, 2),
+    [path]: JSON.stringify(summary, null, 2),
   };
 }

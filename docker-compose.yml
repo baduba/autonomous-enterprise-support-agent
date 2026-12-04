@@ -114,6 +114,11 @@ services:
         condition: service_healthy
     ports:
       - "${AESA_WEB_PORT:-3000}:3000"
+    # Docker overwrites HOSTNAME with the container id at runtime, which makes the
+    # standalone server bind only to the container IP and fails localhost probes.
+    environment:
+      HOSTNAME: 0.0.0.0
+      PORT: "3000"
     restart: unless-stopped
 
   # ---------------------------------------------------------------- observability

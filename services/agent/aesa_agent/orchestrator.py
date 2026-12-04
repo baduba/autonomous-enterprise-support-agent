@@ -7,6 +7,7 @@ import json
 import secrets
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -102,6 +103,28 @@ def _extract_email(message: str) -> str | None:
     return extract_email(message)
 
 
+@dataclass(frozen=True, slots=True)
+class Actor:
+    """Snapshot of the authenticated user.
+
+    Workflow nodes must never depend on live ORM instances: an audit retry or a
+    rollback expires them, and the next attribute read raises MissingGreenlet.
+    """
+
+    id: str
+    role: str
+    email: str
+    locale: str
+    tenant_id: str
+    is_active: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class TenantRef:
+    id: str
+    slug: str
+
+
 class AgentOrchestrator:
     """Executes agent runs, persists checkpoints and emits the live timeline."""
 
@@ -161,7 +184,7 @@ class AgentOrchestrator:
             trace_id=run.trace_id,
         )
 
-    def _sandbox(self, run: WorkflowRun, user: User) -> SandboxClient:
+    def _sandbox(self, run: WorkflowRun, user: Actor) -> SandboxClient:
         if self._sandbox_factory is not None:
             return self._sandbox_factory(run, user)
         return SandboxClient(
@@ -374,7 +397,7 @@ class AgentOrchestrator:
 
     # --------------------------------------------------------------------- nodes
     def _nodes(
-        self, run: WorkflowRun, session: Any, user: User, tenant: Tenant, sandbox: SandboxClient
+        self, run: WorkflowRun, session: Any, user: Actor, tenant: TenantRef, sandbox: SandboxClient
     ) -> dict[str, Any]:
 
         async def authenticate(state: AgentState):
@@ -1427,6 +1450,15 @@ class AgentOrchestrator:
                 tenant = await session.get(Tenant, run.tenant_id)
                 if user is None or tenant is None:
                     raise WorkflowAbort("run owner or tenant missing")
+                actor = Actor(
+                    id=user.id,
+                    role=user.role,
+                    email=user.email,
+                    locale=user.locale,
+                    tenant_id=user.tenant_id,
+                    is_active=user.is_active,
+                )
+                tenant_ref = TenantRef(id=tenant.id, slug=tenant.slug)
                 message = (
                     await session.execute(
                         select(Message)
@@ -1461,16 +1493,16 @@ class AgentOrchestrator:
                 run.status = RunStatus.running.value
                 await session.commit()
 
-                sandbox = self._sandbox(run, user)
-                nodes = self._nodes(run, session, user, tenant, sandbox)
+                sandbox = self._sandbox(run, actor)
+                nodes = self._nodes(run, session, actor, tenant_ref, sandbox)
                 graph = build_graph(nodes)
                 try:
                     async with asyncio.timeout(self.settings.workflow_timeout_seconds):
                         await graph.ainvoke(state, config={"recursion_limit": 60})
                 except TimeoutError:
-                    await self._fail_run(session, run, user, "workflow timeout exceeded")
+                    await self._fail_run(session, run, actor, "workflow timeout exceeded")
                 except WorkflowAbort as exc:
-                    await self._fail_run(session, run, user, str(exc))
+                    await self._fail_run(session, run, actor, str(exc))
                 finally:
                     await sandbox.aclose()
         finally:
@@ -1493,24 +1525,27 @@ class AgentOrchestrator:
         except Exception:  # noqa: BLE001 - metrics must never break a run
             return
 
-    async def _fail_run(self, session: Any, run: WorkflowRun, user: User, reason: str) -> None:
+    async def _fail_run(self, session: Any, run: WorkflowRun, user: Actor, reason: str) -> None:
+        # Read the identifiers once: a partially failed workflow may have left the
+        # session with expired instances, and a sync attribute read would raise.
+        run_id = run.id
+        tenant_id = run.tenant_id
+        scenario = run.scenario or "unclassified"
         run.status = RunStatus.failed.value
         run.error = truncate(reason, 500)
         run.finished_at = datetime.now(UTC)
         await session.commit()
         await AuditLog(session).append(
-            tenant_id=run.tenant_id,
+            tenant_id=tenant_id,
             action="run.failed",
             actor_id=user.id,
             actor_role=user.role,
-            resource=run.id,
+            resource=run_id,
             decision="fail",
             payload={"reason": reason},
         )
-        AGENT_RUNS.labels(
-            status=RunStatus.failed.value, scenario=run.scenario or "unclassified"
-        ).inc()
-        await self._emit(run.id, "run.failed", {"run_id": run.id, "reason": reason})
+        AGENT_RUNS.labels(status=RunStatus.failed.value, scenario=scenario).inc()
+        await self._emit(run_id, "run.failed", {"run_id": run_id, "reason": reason})
 
     async def resume_run(
         self, *, run_id: str, approved: bool, note: str | None, decided_by: Principal
@@ -1526,6 +1561,17 @@ class AgentOrchestrator:
                     raise WorkflowAbort(f"run {run_id} is not awaiting approval")
                 user = await session.get(User, run.user_id)
                 tenant = await session.get(Tenant, run.tenant_id)
+                if user is None or tenant is None:
+                    raise WorkflowAbort("run owner or tenant missing")
+                actor = Actor(
+                    id=user.id,
+                    role=user.role,
+                    email=user.email,
+                    locale=user.locale,
+                    tenant_id=user.tenant_id,
+                    is_active=user.is_active,
+                )
+                tenant_ref = TenantRef(id=tenant.id, slug=tenant.slug)
                 # The route persists the decision atomically before waking us, so we
                 # accept any decided approval for this run (latest wins).
                 approval = (
@@ -1590,8 +1636,8 @@ class AgentOrchestrator:
                     },
                 )
 
-                sandbox = self._sandbox(run, user)
-                nodes = self._nodes(run, session, user, tenant, sandbox)
+                sandbox = self._sandbox(run, actor)
+                nodes = self._nodes(run, session, actor, tenant_ref, sandbox)
                 chain = (
                     ["execute_tool", "verify_outcome", "resolve_or_escalate", "audit_and_report"]
                     if approved
@@ -1603,9 +1649,9 @@ class AgentOrchestrator:
                             partial = await nodes[name](state)
                             state = {**state, **partial}
                 except TimeoutError:
-                    await self._fail_run(session, run, user, "workflow timeout on resume")
+                    await self._fail_run(session, run, actor, "workflow timeout on resume")
                 except WorkflowAbort as exc:
-                    await self._fail_run(session, run, user, str(exc))
+                    await self._fail_run(session, run, actor, str(exc))
                 finally:
                     await sandbox.aclose()
         finally:

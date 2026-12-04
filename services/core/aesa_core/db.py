@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from .models import Base
+from .schema import reconcile_additive
 
 
 def _engine_kwargs(url: str) -> dict:
@@ -52,6 +53,7 @@ class Database:
     async def create_all(self) -> None:
         async with self.engine.begin() as conn:
             await conn.run_sync(self.metadata.create_all)
+            await conn.run_sync(reconcile_additive, self.metadata)
 
     async def drop_all(self) -> None:
         async with self.engine.begin() as conn:

@@ -41,12 +41,24 @@ async def consume_once(settings, db: Database, orchestrator: AgentOrchestrator) 
         )
         run_ids = [row[0] for row in result.all()]
         await session.commit()
-    for run_id in run_ids:
-        WORKER_ACTIVE.inc()
-        try:
-            await orchestrator.start_run(run_id)
-        finally:
-            WORKER_ACTIVE.dec()
+    if not run_ids:
+        return 0
+
+    # Runs are independent, so execute them concurrently up to the configured cap.
+    # The claim above already guarantees no other worker holds these rows.
+    semaphore = asyncio.Semaphore(max(1, settings.worker_concurrency))
+
+    async def execute(run_id: str) -> None:
+        async with semaphore:
+            WORKER_ACTIVE.inc()
+            try:
+                await orchestrator.start_run(run_id)
+            except Exception:  # noqa: BLE001 - one bad run must not stop the worker
+                logger.exception("run %s failed inside the worker loop", run_id)
+            finally:
+                WORKER_ACTIVE.dec()
+
+    await asyncio.gather(*(execute(run_id) for run_id in run_ids))
     return len(run_ids)
 
 

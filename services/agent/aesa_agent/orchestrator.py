@@ -209,6 +209,10 @@ class AgentOrchestrator:
         self.queue_guard = QueueGuard(limit=settings.max_queue_depth)
         self.redis: Any = None
         self.governance: Any = None
+        # Contadores de workflow por run. Ficam no processo porque o worker é quem
+        # executa o run; são persistidos em run.state a cada passo para sobreviver
+        # a uma recuperação.
+        self._counters: dict[str, dict[str, float]] = {}
         self._leases: dict[str, Any] = {}
         self.cache = DecisionCache(
             ttl_seconds=self.settings.decision_cache_ttl_seconds,
@@ -444,6 +448,13 @@ class AgentOrchestrator:
 
     async def _record_usage(self, session: Any, state: AgentState, reply: Any, stage: str) -> None:
         usage = reply.usage
+        # LangGraph não propaga mutação do dict local do nó: o acumulador vive no
+        # processo e é persistido em run.state a cada passo.
+        counters = self._counters.setdefault(str(state["run_id"]), {"calls": 0, "tokens": 0})
+        counters["calls"] = counters.get("calls", 0) + 1
+        counters["tokens"] = (
+            counters.get("tokens", 0) + usage.prompt_tokens + usage.completion_tokens
+        )
         if not usage.simulated and usage.cost_usd == 0.0:
             usage.cost_usd = compute_cost(usage.model, usage.prompt_tokens, usage.completion_tokens)
         session.add(
@@ -553,6 +564,10 @@ class AgentOrchestrator:
         step.latency_ms = latency_ms
         merged = {**state, **partial}
         merged["iterations"] = int(state.get("iterations", 0)) + 1
+        counters = self._counters.get(run.id, {})
+        merged["llm_calls"] = int(counters.get("calls", merged.get("llm_calls", 0)))
+        merged["tokens"] = int(counters.get("tokens", merged.get("tokens", 0)))
+        merged["started_epoch"] = float(counters.get("started", merged.get("started_epoch", 0.0)))
         partial["iterations"] = merged["iterations"]
         run.current_node = node
         run.state = merged
@@ -1793,7 +1808,17 @@ class AgentOrchestrator:
                     "errors": saved.get("errors", []),
                     "iterations": int(run.iterations or 0),
                     "attempts": int(saved.get("attempts", 0)),
+                    # Início lógico do workflow: base do limite de duração. Vem do
+                    # estado salvo para que a recuperação não reinicie o relógio.
+                    "started_epoch": float(saved.get("started_epoch") or time.time()),
+                    "llm_calls": int(saved.get("llm_calls", 0)),
+                    "tokens": int(saved.get("tokens", 0)),
                     "status": RunStatus.running.value,
+                }
+                self._counters[run.id] = {
+                    "calls": int(saved.get("llm_calls", 0)),
+                    "tokens": int(saved.get("tokens", 0)),
+                    "started": float(state["started_epoch"]),
                 }
                 run.status = RunStatus.running.value
                 await session.commit()
@@ -1892,21 +1917,22 @@ class AgentOrchestrator:
         São verificados **antes** de cada chamada, então um laço que não converge
         para por orçamento, não por sorte.
         """
-        calls = int(state.get("llm_calls", 0))
+        counters = self._counters.get(str(state.get("run_id")), {})
+        calls = int(counters.get("calls", 0))
         if self.settings.workflow_max_llm_calls and calls >= self.settings.workflow_max_llm_calls:
             LIMIT_BLOCKS.labels(scope="workflow_calls").inc()
             limit = self.settings.workflow_max_llm_calls
             raise LimitExceeded(
                 "workflow_calls", f"workflow reached {calls} LLM calls (max {limit})"
             )
-        tokens = int(state.get("tokens", 0))
+        tokens = int(counters.get("tokens", 0))
         if self.settings.workflow_max_tokens and tokens >= self.settings.workflow_max_tokens:
             LIMIT_BLOCKS.labels(scope="workflow_tokens").inc()
             raise LimitExceeded(
                 "workflow_tokens",
                 f"workflow consumed {tokens} tokens (limit {self.settings.workflow_max_tokens})",
             )
-        started = float(state.get("started_epoch") or 0.0)
+        started = float(counters.get("started") or 0.0)
         if started and self.settings.workflow_max_seconds:
             elapsed = time.time() - started
             if elapsed > self.settings.workflow_max_seconds:
@@ -2052,6 +2078,14 @@ class AgentOrchestrator:
                 if not approved:
                     state["blocked"] = True
                     state["policy_decision"] = "deny"
+                # Retomada após aprovação: os contadores continuam de onde pararam,
+                # senão o teto por workflow voltaria a zero no meio do trabalho.
+                persisted = dict(run.state or {})
+                self._counters[run.id] = {
+                    "calls": int(persisted.get("llm_calls", 0)),
+                    "tokens": int(persisted.get("tokens", 0)),
+                    "started": float(persisted.get("started_epoch") or time.time()),
+                }
                 run.status = RunStatus.running.value
                 await session.commit()
                 await AuditLog(session).append(

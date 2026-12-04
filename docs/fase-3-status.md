@@ -45,9 +45,9 @@ classificações exigidas:
 | 2.2 | Orçamento por tenant | contadores por tenant compartilhados | idem | `test_tenant_limit_is_shared_between_users_of_the_same_tenant` | 2º usuário barrado pelo teto do tenant | ✅ | — |
 | 2.3 | RPM por usuário/modelo/provedor | balde `llm` + gate por modelo | `ratelimit.py`, `orchestrator` | k6 | 10,3% de 429 com limite padrão | 🟡 | RPM por **provedor** não existe |
 | 2.4 | TPM por modelo/provedor | só campos de configuração | `config.py` (`llm_tpm_model`) | — | — | ⬜ | exige contabilizar tokens por janela |
-| 2.5 | Limite de tokens por workflow | `_enforce_workflow_limits` | `orchestrator` | coberto por testes de orçamento | limite configurável de 40.000 | 🟠 | sem teste dedicado derrubando um workflow por tokens |
-| 2.6 | Limite de chamadas por workflow | idem | idem | idem | 12 chamadas | 🟠 | idem |
-| 2.7 | Limite de duração por workflow | idem | idem | idem | 180 s | 🟠 | idem |
+| 2.5 | Limite de tokens por workflow | acumulador por run + `_enforce_workflow_limits` | `orchestrator._record_usage` | `test_workflow_token_limit_is_enforced` | run falha com `workflow_tokens` | ✅ | contador é do processo; persistido em `run.state` a cada passo |
+| 2.6 | Limite de chamadas por workflow | idem | idem | `test_workflow_call_limit_stops_a_run_that_keeps_calling` | run falha em `LimitExceeded: workflow_calls` | ✅ | — |
+| 2.7 | Limite de duração por workflow | `started_epoch` persistido | idem | `test_workflow_duration_limit_is_enforced` | limite dispara com relógio deslocado | 🟡 | o teste empurra o início para trás em vez de esperar 180 s |
 | 2.8 | Concorrência por modelo efetivo | chave `model:<modelo real>` | `orchestrator._decide`, `router.model_for` | `test_concurrency_gate_caps_parallel_execution` | limite por modelo, não por modo | ✅ | — |
 | 2.9 | Reserva com identificador único | `Reservation.id` (uuid) | `distributed.py` | `test_budget_reservation_is_atomic…` | `pending()` conta abertas | ✅ | — |
 | 2.10 | Expiração/reconciliação de reservas | TTL + sweep | idem | `test_abandoned_reservation_is_swept…` | ver 1.6 | ✅ | — |
@@ -156,8 +156,9 @@ classificações exigidas:
 
 ## 11. Resumo numérico
 
-- **166 testes** passando, **10 ignorados** (integração real só roda com variáveis de ambiente).
+- **172 testes** passando, **10 ignorados** (integração real só roda com variáveis de ambiente).
 - **10 testes de integração contra Redis e Postgres reais**, executados nesta máquina.
+- **6 testes** dedicados a tetos por workflow (chamadas, tokens, duração, desligado por zero).
 - **8 cenários de resiliência** executados com containers reais; 1 com oráculo externo forte.
 - **−54,2%** de caracteres de prompt, **−26,5%** de chamadas, **84/84** de qualidade.
 - **+27%** de vazão e **−37%** no p95 do run de 1 → 2 workers (sublinear, medido).

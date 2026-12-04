@@ -1787,6 +1787,10 @@ class AgentOrchestrator:
             self._started.pop(run_id, None)
             await self._refresh_session_gauge()
 
+    async def refresh_gauges(self) -> None:
+        """Recalcula gauges globais (uso: fim de batch do worker e scrape)."""
+        await self._refresh_session_gauge()
+
     async def _refresh_session_gauge(self) -> None:
         """Sessions with a run currently in flight (cheap, bounded query)."""
         try:

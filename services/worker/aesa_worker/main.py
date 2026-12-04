@@ -64,6 +64,9 @@ async def consume_once(settings, db: Database, orchestrator: AgentOrchestrator) 
                 await _observe_queue_wait(settings, db, run_id, started)
 
     await asyncio.gather(*(execute(run_id) for run_id in run_ids))
+    # Gauges globais (sessões/ativos) envelhecem quando sessões são fechadas sem
+    # passar pelo fluxo do run; recalcular ao fim do batch mantém o painel honesto.
+    await orchestrator.refresh_gauges()
     return len(run_ids)
 
 

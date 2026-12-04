@@ -54,10 +54,11 @@ class LiteLLMProvider:
             raise ProviderError("litellm extra is not installed") from exc
 
         started = time.perf_counter()
+        messages = build_messages(context)
         try:
             response = await litellm.acompletion(
                 model=self.model,
-                messages=build_messages(context),
+                messages=messages,
                 temperature=0.1,
                 max_tokens=self.max_tokens,
                 timeout=self.timeout,
@@ -82,6 +83,7 @@ class LiteLLMProvider:
                 model=self.model,
                 provider=self.name,
                 simulated=False,
+                prompt_chars=sum(len(str(m.get("content", ""))) for m in messages),
             ),
             raw={"model": self.model},
         )

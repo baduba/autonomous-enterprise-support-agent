@@ -508,6 +508,33 @@ TOOL_ARG_MODELS: dict[str, type[BaseModel]] = {
 }
 
 
+_KEEP_FIELDS = (
+    "type",
+    "description",
+    "pattern",
+    "minLength",
+    "maxLength",
+    "minimum",
+    "maximum",
+    "enum",
+)
+
+
+def _compact_field(spec: dict[str, Any]) -> dict[str, Any]:
+    """Strip schema noise that only the model pays for.
+
+    Pydantic emits `title`, `default` and `anyOf: [X, null]` for optional fields.
+    None of that helps the model fill the argument, and it is sent on every call.
+    """
+    if "anyOf" in spec:
+        branches = [item for item in spec["anyOf"] if item.get("type") != "null"]
+        merged = {**branches[0]} if len(branches) == 1 else {"type": "string"}
+        if "description" in spec:
+            merged["description"] = spec["description"]
+        spec = merged
+    return {key: spec[key] for key in _KEEP_FIELDS if key in spec}
+
+
 def tool_schemas(names: list[str]) -> dict[str, dict[str, Any]]:
     """JSON schemas for the tools a caller may use (fed to the model)."""
     schemas: dict[str, dict[str, Any]] = {}
@@ -519,7 +546,9 @@ def tool_schemas(names: list[str]) -> dict[str, dict[str, Any]]:
         schemas[name] = {
             "description": TOOL_SPECS[name].description,
             "risk": TOOL_SPECS[name].risk.value,
-            "parameters": schema.get("properties", {}),
+            "parameters": {
+                field: _compact_field(spec) for field, spec in schema.get("properties", {}).items()
+            },
             "required": schema.get("required", []),
         }
     return schemas

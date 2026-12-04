@@ -262,6 +262,7 @@ class AgentOrchestrator:
                 cost_usd=usage.cost_usd,
                 cached=usage.cached,
                 simulated=usage.simulated,
+                prompt_chars=usage.prompt_chars,
                 latency_ms=usage.latency_ms,
             )
         )
@@ -448,14 +449,13 @@ class AgentOrchestrator:
                     session_id=run.session_id,
                 )
                 force_failure = current.get("fault_mode") == "provider"
-                allowed = tools_for_role(user.role)
+                # Classification decides intent/severity only: sending the tool
+                # catalogue here was pure input cost.
                 context = DecisionContext(
                     stage="classify",
                     user_message=current["user_message"],
                     role=user.role,
                     locale=user.locale,
-                    allowed_tools=allowed,
-                    tool_schemas=tool_schemas(allowed),
                     history=current.get("history", []),
                 )
                 route = await self._decide(

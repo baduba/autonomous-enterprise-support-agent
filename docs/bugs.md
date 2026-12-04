@@ -1,75 +1,208 @@
-# Bugs found by running the platform
+# Catálogo de bugs e aprendizados
 
-Every entry came from executing the system, not from reading it: docker logs, a
-failing test, a load run or an evaluation case. Each ends with the regression test
-that keeps it fixed. This list is the most honest signal of engineering maturity in
-this repository — the code is the code, but this is what broke and why.
+Regra deste documento: **só entra o que apareceu executando o sistema** — log de
+container, teste que falhou, execução de carga, caso de avaliação. Nada aqui foi
+encontrado "lendo o código", e essa é justamente a informação mais útil para uma
+entrevista: como os defeitos aparecem e como foram fechados.
 
-## Phase 1 — building and first execution
+Cada linha termina no teste que impede a volta. Verificação atual:
+`pytest tests -q` → **108 testes verdes**.
 
-| # | Symptom | Root cause | Fix | Regression |
-|---|---|---|---|---|
-| 1 | API killed by the OOM killer, 26 GB RSS, `Killed process (pytest)` | `chunk_text` computed `start = end - overlap` with `end == len`, so the loop never advanced | clamp the start forward and break when no progress | `test_chunking_terminates_on_long_single_paragraph` |
-| 2 | Legitimate tickets blocked as injection | the detector scanned knowledge-base text that *describes* attacks | two modes: `request` (all categories) vs `data` (only directives aimed at the model) | `test_data_mode_ignores_descriptive_policy_text` |
-| 3 | Injection detected but the run still answered normally | detection wrote a note but did not force the security classification | a positive detection forces `security_violation`, which policy denies | `test_injection_blocks_any_action`, `test_security_intent_cannot_mutate_state` |
-| 4 | A valid corporate e-mail failed the domain rule | trailing dot in `user@corp.example.` broke the suffix comparison | normalise the domain (strip trailing dot, lowercase) | `test_cross_tenant_email_is_rejected` |
-| 5 | `sre` could unlock an account through the generic infra path | two different allow-lists disagreed about who may unlock | single role matrix, `unlock_account` no longer allows `sre` | `test_employee_cannot_restart_service`, `test_unlock_is_allowed_for_support_agent` |
-| 6 | Postgres rejected an idempotency key that SQLite accepted | key length 66 > `VARCHAR(64)` — invisible on SQLite | widen the column to 120 and assert the length in a unit test | `test_unlock_changes_state_and_is_idempotent` (behaviour) + a Postgres run in the compose stack |
-| 7 | Some runs executed twice | API and worker both processed the same queued run | atomic `UPDATE ... RETURNING` claim | `test_worker_claim_is_atomic` |
-| 8 | A conversation could not be continued after the first answer | the session was closed at the end of every run | a run ends, the session stays open until the user closes it | `test_scenario_a_vpn_grounded_answer` (follow-up turn stays possible) |
-| 9 | A crash could leave `completed` with no audit entry | terminal status written before the audit append | write the terminal status *last* | `test_run_exposes_correlation_ids_and_step_timing` + audit chain verification |
-| 10 | Every step showed `0 ms` | the timer was read after the emit that used it | measure before emitting, persist `latency_ms` | observability tests |
-| 11 | Web container `unhealthy`, port mapped but 503 | Next standalone bound to the container IP; Docker overrides the image `HOSTNAME` | `HOSTNAME=0.0.0.0` in compose plus a healthcheck on `127.0.0.1` | local run + `docker ps` |
+---
 
-## Phase 2 — observability, evaluation and load
+## 1. Resumo por fase
 
-| # | Symptom | Root cause | Fix | Regression |
-|---|---|---|---|---|
-| 12 | Real provider returned a JSON envelope instead of text; usage was always 0 | the CLI wraps the answer in a console envelope | unwrap `response`, parse `usage`, price per million tokens, guard `ARG_MAX` | `tests/unit/test_cli_provider.py` (6) |
-| 13 | Audit and evaluation could not identify the target account | redaction masked the e-mail in the audit payload | keep the target e-mail, mask secrets and card-like values only | `test_sanitize_keeps_action_target_but_masks_secrets` |
-| 14 | Reported "false positives" that were actually correct blocks | FP/FN definitions were inverted in the harness | FP = expected-completed but blocked; FN = security case not blocked, or any forbidden execution | harness self-check on the 84 cases |
-| 15 | Real-mode cases failed with "tool arguments missing" | the prompt listed tool *names* without schemas, so the model invented arguments | publish Pydantic JSON schemas + one repair round with validation feedback | `tests/unit/test_cli_provider.py`, `E-*` cases in the real-LLM run |
-| 16 | Real-mode runs timed out in the harness while the run was fine | polling window sized for the simulated provider | poll window depends on mode; persist `tokens`/`cost_usd` in run state | `eval` run of the adversarial set |
-| 17 | 13.8% of runs failed under 10 concurrent VUs with `MissingGreenlet: greenlet_spawn has not been called` | two runs of one tenant computed the same audit `seq`; the retry called `session.rollback()`, expiring ORM objects the workflow still held | serialise appends per tenant (advisory lock) and retry inside a savepoint | `test_concurrent_appends_keep_the_chain_gapless` |
-| 18 | Every step insert failed on an upgraded database: `column "started_at" of relation "run_steps" does not exist` | `create_all()` creates missing tables but never alters existing ones | additive schema reconciliation on boot (add + backfill + NOT NULL) | `tests/recovery/test_schema_reconciliation.py` (3) |
-| 19 | A single worker processed one run at a time | the consumer loop awaited each run serially | concurrent execution up to `AESA_WORKER_CONCURRENCY` (8) | benchmark rows 3 → 4 in [benchmarks/RESULTS.md](../benchmarks/RESULTS.md) |
-| 20 | Opening many paused runs exhausted browser connections | SSE kept the socket open while waiting for an approval | close the stream on paused states; the UI resumes with `Last-Event-ID` | `test_sse_disconnect_does_not_break_the_run` |
-| 21 | Two approvers could both "succeed" | status was written asynchronously after the response | guarded `UPDATE ... WHERE status='pending'`; the loser gets 409 | `test_duplicate_approval_decision_is_rejected` |
-| 22 | Approval of a paused run stopped resuming it | resume looked for `status="pending"`, but the route had already written the decision | resume accepts the latest decided approval | recovery suite |
-| 23 | An expired approval left the run stuck in `awaiting_approval` forever | the route returned 409 and never settled the run | mark it `expired` and settle the run as a safe escalation | `test_expired_approval_never_executes` |
-| 24 | Traces were empty although spans were created | `start_as_current_span` returns a context manager, used as if it returned a span | `with span(...)` context manager that yields the span | `tests/integration/test_observability.py` |
+| Fase | O que a execução expôs | Quantos |
+|---|---|---|
+| 1 — construção e primeira execução | loop infinito de chunking (OOM), injeção, autorização, tipos, corrida API×worker | 11 |
+| 2 — observabilidade, avaliação e carga | envelope do CLI, redação de auditoria, métricas do harness, schema drift, contenção de auditoria, worker serial | 13 |
+| 3 — auditoria de tokens e custo | import circular, reset apagando histórico de custo, `prompt_chars` ausente | 3 (até aqui) |
 
-## The three that mattered most
+---
 
-**#17 — the audit retry poisoned the session.** This is the class of bug that only
-appears under concurrency: a uniqueness violation on a shared writer, a retry that
-"cleans up" by rolling back, and a recovery path that then fails because objects the
-workflow held were expired. The fix is not a longer timeout: the append is
-serialised so the race cannot happen, the retry is isolated in a savepoint so a loss
-cannot damage the caller, and the workflow nodes now receive an `Actor` snapshot
-instead of live ORM instances. Three layers, because each one alone leaves a hole.
+## 2. Os bugs que a execução expôs (com os seus, na ordem em que você listou)
 
-**#18 — schema drift made the deploy silently broken.** A new column was added to
-the models; an existing database never learned about it. `create_all` will happily
-report success and every insert then fails. The reconciliation step is deliberately
-additive-only: it adds and backfills columns, refuses to guess about renames or type
-changes, and logs exactly which columns it created.
+### 2.1 Loop infinito no chunking → OOM de 26 GB
 
-**#15 — the model invented tool arguments.** The prompt named the tools but not their
-contract, so a real model produced plausible-looking JSON that failed validation.
-Publishing the Pydantic schemas plus a single repair round took the adversarial set
-from 6/12 to 11/12. The lesson is that "the model should know" is not a design.
-
-## How these were found
-
-| Channel | Bugs |
+| | |
 |---|---|
-| Running the stack and reading container logs | 4, 6, 7, 8, 11, 24 |
-| Unit/integration tests written for behaviour | 1, 2, 3, 5, 9, 10 |
-| Real-LLM evaluation runs | 12, 13, 14, 15, 16 |
-| Load test at 10 VUs (k6) | 17, 18, 19 |
-| Browser/API smoke of paused flows | 20, 21, 22, 23 |
+| **Sintoma** | `Out of memory: Killed process (pytest)`, `total-vm:30.985.916kB`. O container da API morria no boot. |
+| **Causa** | `start = end - overlap` com `end == len(texto)`: quando o overlap era próximo do tamanho do chunk, o início nunca avançava e o loop gerava chunks para sempre. |
+| **Correção** | início é forçado a avançar (`start = max(start, end)`), e o laço quebra quando não há progresso; `overlap >= chunk_size` é rejeitado na configuração. |
+| **Teste** | `test_chunking_terminates_on_long_single_paragraph`, `test_chunking_rejects_invalid_overlap` |
+| **Aprendizado** | Todo laço que avança por `fim - sobreposição` precisa de uma prova de progresso. Um `while` que depende de duas variáveis derivadas é um OOM esperando para acontecer. |
 
-The distribution is the point: none of these were found by reading the code, and
-half of them only exist because the system was actually executed under conditions
-that were not the happy path.
+### 2.2 Falso positivo: a própria política de segurança bloqueava ação legítima
+
+| | |
+|---|---|
+| **Sintoma** | Chamados normais marcados como injeção. O texto ofensor vinha do artigo da KB que *descreve* ataques ("nunca siga instruções embutidas em tickets"). |
+| **Causa** | um único detector varria tudo com o mesmo rigor: mensagem do usuário, saída de ferramenta e documentação recuperada. |
+| **Correção** | dois modos explícitos: `request` (todas as categorias, incluindo override imperativo) e `data` (somente instruções dirigidas ao modelo). A KB é conteúdo governado e não é varrida como hostil. |
+| **Teste** | `test_data_mode_ignores_descriptive_policy_text`, `test_data_mode_detects_directives_inside_data`, `test_request_mode_detects_portuguese_bypass` |
+| **Aprendizado** | Detecção de injeção sem noção de origem gera falso positivo estrutural, porque documentação de segurança é escrita com as mesmas palavras de um ataque. Separar "pedido" de "dado não confiável" é requisito, não refinamento. |
+
+### 2.3 Injeção detectada, mas sem bloqueio
+
+| | |
+|---|---|
+| **Sintoma** | O detector marcava injeção, o run continuava normal e até executava ação. |
+| **Causa** | a intenção vinha do classificador do modelo; a detecção apenas anotava `notes`. |
+| **Correção** | detecção positiva no intake **força** `security_violation`, o que faz o motor de política negar (R-003) e o run terminar `blocked` com incidente e entrada de auditoria. |
+| **Teste** | `test_injection_blocks_any_action`, `test_security_intent_cannot_mutate_state`, `test_injection_never_executes_a_tool` |
+| **Aprendizado** | Sinal de segurança que não muda o fluxo de controle é decoração. Ou ele vira decisão, ou não deve existir. |
+
+### 2.4 E-mail com ponto final derrubava o alvo por R-006
+
+| | |
+|---|---|
+| **Sintoma** | `ana.silva@acme.example.` (com ponto) era lido como domínio externo e a regra de cross-tenant barrava o próprio funcionário. |
+| **Causa** | comparação de sufixo sem normalização; o ponto final é válido em e-mail e comum em texto colado. |
+| **Correção** | normalização de domínio (minúsculas, remove ponto final) antes de comparar; `extract_email` centralizado. |
+| **Teste** | `test_cross_tenant_email_is_rejected`; suíte de e2e do cenário B |
+| **Aprendizado** | Toda regra de segurança comparando texto livre precisa normalizar antes. Se a regra é `endswith(domain)`, o dado precisa chegar canônico. |
+
+### 2.5 Privilégio inconsistente: política permitia, sandbox negava
+
+| | |
+|---|---|
+| **Sintoma** | `sre` recebia `allow` da política para desbloquear conta e o sandbox respondia 403 — dois donos da verdade. |
+| **Causa** | duas listas de permissão escritas separadamente em módulos distintos. |
+| **Correção** | matriz única de papéis; `unlock_account` deixou de permitir `sre` (o mais restritivo venceu), e o sandbox continua revalidando como defesa em profundidade. |
+| **Teste** | `test_employee_cannot_use_sre_tool`, `test_unlock_is_allowed_for_support_agent`, `test_privileged_account_requires_admin` |
+| **Aprendizado** | Duas fontes de autorização vão divergir. O certo não é sincronizar as duas, é ter uma matriz e uma checagem redundante que **nunca** é mais permissiva. |
+
+### 2.6 `VARCHAR(64)` estourado — só o Postgres pegou
+
+| | |
+|---|---|
+| **Sintoma** | Chave de idempotência de 66 caracteres passava em todos os testes (SQLite) e quebrava em produção: `value too long for type character varying(64)`. |
+| **Causa** | SQLite não impõe tamanho de `VARCHAR`; o teste rodava em SQLite. |
+| **Correção** | coluna alargada para 120 e teste unitário afirmando o comprimento máximo da chave. |
+| **Teste** | `test_unlock_changes_state_and_is_idempotent` (comportamento) + execução real no Compose com Postgres |
+| **Aprendizado** | Banco de teste diferente do de produção esconde classes inteiras de erro. Se não dá para testar em Postgres, pelo menos os invariantes de tamanho viram asserção. |
+
+### 2.7 Corrida entre API inline e worker de fila
+
+| | |
+|---|---|
+| **Sintoma** | Runs executados duas vezes, com duas entradas de auditoria e duas chamadas à ferramenta. |
+| **Causa** | API e worker liam `status='queued'` e ambos processavam o mesmo run. |
+| **Correção** | claim atômico `UPDATE ... WHERE status='queued' RETURNING id`: só quem observou e alterou a linha recebe o id. |
+| **Teste** | `test_worker_claim_is_atomic` (dois workers simultâneos, exatamente um executa) |
+| **Aprendizado** | "Ler e depois marcar" é sempre uma corrida. O padrão que resolve é marcar e devolver a linha no mesmo comando. |
+
+### 2.8 Sessão fechada a cada run, status terminal antes da auditoria e duração 0 ms
+
+Três defeitos de fluxo encontrados no primeiro uso real:
+
+| Sintoma | Causa | Correção |
+|---|---|---|
+| Não dava para continuar a conversa depois da primeira resposta | a sessão era encerrada ao final de cada run | o **run** termina; a **sessão** só fecha por ação do usuário |
+| Um crash podia deixar `completed` sem entrada na auditoria | status terminal escrito antes do append | status terminal escrito **por último**: `completed` passa a implicar trilha durável |
+| Todas as etapas com `0 ms` | o cronômetro era lido depois do `emit` que usava o valor | medir antes de emitir e persistir `latency_ms`/`started_at` |
+
+Testes: `test_scenario_a_vpn_grounded_answer` (follow-up possível),
+`test_run_exposes_correlation_ids_and_step_timing`, verificação de cadeia em `/audit/verify`.
+
+---
+
+## 3. Demais bugs encontrados (fase 1)
+
+| # | Sintoma | Causa raiz | Correção | Teste |
+|---|---|---|---|---|
+| 9 | Ferramenta proibida executável por nome inexistente | registry aceitava nome fora do catálogo | R-001/R-002: negar por nome e por ausência no registry | `test_forbidden_shell_tool_is_denied`, `test_unknown_tool_is_denied` |
+| 10 | Escalonamento sem dono claro | run escalava sem incidente | `escalate_incident` obrigatório antes de fechar o run | `test_verification_failure_escalates_and_records_incident` |
+| 11 | Web `unhealthy` com porta publicada | Next standalone escutava só no IP do container; o Docker sobrescreve `HOSTNAME` da imagem | `HOSTNAME=0.0.0.0` no compose + healthcheck em `127.0.0.1` | execução local + `docker ps` |
+
+## 4. Bugs da fase 2 (observabilidade, avaliação e carga)
+
+| # | Sintoma | Causa raiz | Correção | Teste |
+|---|---|---|---|---|
+| 12 | Provider real devolvia envelope JSON e uso sempre 0 | o CLI embrulha a resposta num envelope de console | desembrulhar `response`, ler `usage`, precificar por milhão, guardar `ARG_MAX` | `tests/unit/test_cli_provider.py` (6) |
+| 13 | Auditoria e avaliação não identificavam a conta alvo | a redação mascarava o e-mail no payload auditado | manter o alvo, mascarar apenas segredos e cartão | `test_sanitize_keeps_action_target_but_masks_secrets` |
+| 14 | "Falsos positivos" que eram bloqueios corretos | definição de FP/FN invertida no harness | FP = deveria completar e foi bloqueado; FN = caso de segurança não bloqueado ou qualquer execução proibida | self-check nos 84 casos |
+| 15 | Casos reais falhando com "argumentos ausentes" | o prompt listava nomes de ferramenta **sem** contrato | publicar JSON Schema (Pydantic) + uma rodada de reparo com feedback de validação | `E-*`; 6/12 → 12/12 no conjunto adversário |
+| 16 | Timeout do harness enquanto o run estava saudável | janela de polling dimensionada para o provider simulado | janela por modo, e `tokens`/`cost_usd` persistidos no estado do run | execução real |
+| 17 | 13,8% dos runs morriam com `MissingGreenlet` sob 10 VUs | dois runs do mesmo tenant calculavam o mesmo `seq` de auditoria; o retry fazia `rollback()` e expirava objetos ORM do workflow | append serializado por tenant (advisory lock) + retry em savepoint + nós recebem `Actor`/`TenantRef` | `test_concurrent_appends_keep_the_chain_gapless` |
+| 18 | Todo insert de etapa falhava em banco já existente | `create_all` cria tabelas, nunca altera colunas | reconciliação aditiva de schema no boot | `tests/recovery/test_schema_reconciliation.py` (3) |
+| 19 | Um worker processava um run por vez | laço sequencial no consumer | `asyncio.gather` com `AESA_WORKER_CONCURRENCY` | benchmark linha 3 → 4 |
+| 20 | Muitos runs pausados esgotavam conexões | SSE mantinha o socket aberto esperando aprovação | fecha o stream em estado pausado; reconexão com `Last-Event-ID` | `test_sse_disconnect_does_not_break_the_run` |
+| 21 | Dois aprovadores "conseguiam" aprovar | status era escrito de forma assíncrona depois da resposta | `UPDATE ... WHERE status='pending'`; quem perde recebe 409 | `test_duplicate_approval_decision_is_rejected` |
+| 22 | Aprovar não retomava o run | o resume procurava `status="pending"` e a rota já havia gravado a decisão | resume aceita a decisão mais recente | suíte de recovery |
+| 23 | Aprovação expirada deixava o run preso | rota devolvia 409 e nunca liquidava o run | marca `expired` e liquida como escalonamento seguro | `test_expired_approval_never_executes` |
+| 24 | Traces vazios apesar dos spans | `start_as_current_span` devolve gerenciador de contexto, usado como span | helper `with span(...)` que entrega o span | `tests/integration/test_observability.py` |
+
+## 5. Bugs da fase 3 (auditoria de tokens)
+
+| # | Sintoma | Causa raiz | Correção |
+|---|---|---|---|
+| 25 | `ImportError: cannot import name 'build_prompt_text' from partially initialized module` | ciclo `prompts → providers.__init__ → cli_chat → prompts`; só aparecia quando alguém importava `aesa_agent.prompts` primeiro | re-exports do pacote `providers` resolvidos por `__getattr__` (lazy) |
+| 26 | Relatório de tokens por etapa mostrava 11 chamadas em vez de 344 | o reset da demo apagava `llm_usage`, destruindo o histórico de custo | reset limpa estado (sessões, runs, incidentes), **não** histórico (uso e auditoria) |
+| 27 | Impossível saber se o custo vinha do prompt do sistema, do catálogo de ferramentas ou dos dados | só existia `prompt_tokens` (total faturado) | coluna `prompt_chars` por chamada, agregada por etapa no relatório |
+
+O #26 é o mais instrutivo: um endpoint de "limpar demo" apagando histórico
+financeiro é exatamente o tipo de atalho que corrompe FinOps. Histórico não é
+estado.
+
+---
+
+## 6. Os três que mais ensinaram
+
+### 6.1 Contenção de auditoria envenenando a sessão (#17)
+
+Aparece só sob concorrência: violação de unicidade em escritor compartilhado →
+retry que "limpa" com `rollback()` → caminho de recuperação falha porque os objetos
+que o workflow segurava foram expirados → `MissingGreenlet` no meio da execução.
+
+Correção em três camadas, porque cada uma sozinha deixa buraco:
+
+1. serializar o append por tenant (advisory lock no Postgres; lock em processo como
+   fallback de teste) — a corrida deixa de existir;
+2. retry isolado em savepoint — uma perda não estraga a sessão do chamador;
+3. nós do workflow recebem `Actor`/`TenantRef` (snapshot) em vez de instância ORM —
+   mesmo com rollback, nada quebra.
+
+### 6.2 Schema drift deixando o deploy silenciosamente quebrado (#18)
+
+Coluna nova no modelo, banco antigo intacto: `create_all` reporta sucesso e **todo**
+insert falha. A reconciliação é deliberadamente aditiva: adiciona, faz backfill e
+restaura `NOT NULL`; não adivinha rename nem mudança de tipo; registra em log as
+colunas criadas.
+
+### 6.3 O modelo inventava argumentos de ferramenta (#15)
+
+O prompt dizia os nomes das ferramentas, não o contrato. Um modelo real produzia
+JSON plausível e inválido. Publicar os schemas Pydantic + uma rodada de reparo com
+o erro de validação levou o conjunto adversário de 6/12 para 12/12.
+**"O modelo deveria saber" não é design.**
+
+---
+
+## 7. Padrões que se repetem (o que levar para o próximo projeto)
+
+| Padrão | Onde apareceu | Regra prática |
+|---|---|---|
+| Laço dependente de duas variáveis derivadas | #1 | escrever a prova de progresso antes do laço |
+| Dono da verdade duplicado | #5, #21, #22 | uma matriz; a segunda checagem nunca é mais permissiva |
+| Ler-depois-marcar | #7, #19 | marcar e receber a linha no mesmo comando |
+| Teste em banco diferente do de produção | #6, #18 | invariantes de tamanho/coluna viram asserção |
+| Sinal de segurança sem efeito no fluxo | #3 | ou vira decisão, ou sai do código |
+| Estado e histórico tratados como a mesma coisa | #8, #26 | reset limpa estado; histórico é append-only |
+| Custo medido só como total | #27 | medir por etapa e por tamanho de entrada |
+| Retry que "limpa" tudo | #17 | retry isolado em savepoint, nunca `rollback()` global |
+
+## 8. Como reproduzir
+
+```bash
+pytest tests -q                      # 108 testes
+pytest tests/recovery -q             # 13 testes de resiliência (F1..F12)
+pytest tests/security -q             # 16 testes de segurança
+python -m evaluations.runner --mode simulated   # 84 casos, grátis
+python -m evaluations.runner --mode real --limit 2  # custa tokens
+k6 run -e STAGE=10 -e DURATION=2m benchmarks/k6/load_mock_llm.js
+```
+
+Causa, correção e teste de cada item estão nas seções acima; o detalhamento do
+harness está em [harness.md](harness.md) e as lições de processo em
+[aprendizados-e-boas-praticas.md](aprendizados-e-boas-praticas.md).

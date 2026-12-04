@@ -5,6 +5,7 @@ from typing import Any
 
 from aesa_core.schemas import AgentDecision, Intent, Severity
 
+from ..prompts import build_prompt_text
 from ..sanitize import estimate_tokens, extract_email
 from .base import DecisionContext, LLMReply, Usage
 
@@ -182,6 +183,7 @@ class SimulatedProvider:
             model=self.model,
             provider=self.name,
             simulated=True,
+            prompt_chars=len(build_prompt_text(context)),
         )
         return LLMReply(decision=decision, usage=usage, raw={"provider": self.name})
 

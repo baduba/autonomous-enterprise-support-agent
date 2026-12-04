@@ -23,6 +23,10 @@ class Usage:
     provider: str = "simulated"
     simulated: bool = True
     cached: bool = False
+    # Size of the prompt we actually sent. Token audits need the input *shape*,
+    # not only the billed total: a huge system prompt and a huge data payload have
+    # completely different fixes.
+    prompt_chars: int = 0
 
 
 @dataclass

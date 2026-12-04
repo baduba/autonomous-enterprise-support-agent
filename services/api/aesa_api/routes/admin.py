@@ -6,7 +6,6 @@ from aesa_core.models import (
     Approval,
     ChatSession,
     Incident,
-    LLMUsage,
     Message,
     RunStep,
     ToolCall,
@@ -53,6 +52,8 @@ async def reset_demo(
     finally:
         await client.aclose()
 
+    # Spend history and the audit chain are *history*, not state: deleting them to
+    # make the dashboard look clean after a reset would defeat the point of FinOps.
     for model in (
         ToolCall,
         RunStep,
@@ -60,7 +61,6 @@ async def reset_demo(
         WorkflowRun,
         Message,
         ChatSession,
-        LLMUsage,
         Incident,
     ):
         await session.execute(delete(model).where(model.tenant_id == principal.tenant_id))

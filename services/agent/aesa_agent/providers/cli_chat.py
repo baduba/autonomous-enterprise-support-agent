@@ -142,6 +142,7 @@ class CliChatProvider:
                 model=self.model,
                 provider=self.name,
                 simulated=False,
+                prompt_chars=len(prompt),
             ),
             raw={
                 "cli": argv[0],

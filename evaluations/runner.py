@@ -506,6 +506,7 @@ async def evaluate(
             )
 
     summary = summarise(results, mode=mode, model=model_label)
+    summary["stages"] = await stage_usage(api_app.state.db)
     summary.update(
         {
             "datasets": [str(path) for path in datasets],
@@ -531,6 +532,46 @@ async def evaluate(
         json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
     return summary
+
+
+async def stage_usage(db: Any) -> dict[str, dict[str, float]]:
+    """Aggregate token consumption per workflow stage.
+
+    The token bill is only actionable per stage: "the agent is expensive" does not
+    tell you whether to shrink the system prompt (every call), the tool catalogue
+    (every plan call) or the observations (every investigate call).
+    """
+    from aesa_core.models import LLMUsage
+    from sqlalchemy import func, select
+
+    async with db.session() as session:
+        rows = (
+            await session.execute(
+                select(
+                    LLMUsage.stage,
+                    func.count().label("calls"),
+                    func.coalesce(func.sum(LLMUsage.prompt_tokens), 0).label("prompt_tokens"),
+                    func.coalesce(func.sum(LLMUsage.completion_tokens), 0).label(
+                        "completion_tokens"
+                    ),
+                    func.coalesce(func.sum(LLMUsage.prompt_chars), 0).label("prompt_chars"),
+                    func.coalesce(func.sum(LLMUsage.cost_usd), 0.0).label("cost_usd"),
+                ).group_by(LLMUsage.stage)
+            )
+        ).all()
+    total_tokens = sum(int(row.prompt_tokens) + int(row.completion_tokens) for row in rows) or 1
+    out: dict[str, dict[str, float]] = {}
+    for row in rows:
+        tokens = int(row.prompt_tokens) + int(row.completion_tokens)
+        out[row.stage] = {
+            "calls": int(row.calls),
+            "prompt_tokens": int(row.prompt_tokens),
+            "completion_tokens": int(row.completion_tokens),
+            "prompt_chars": int(row.prompt_chars),
+            "cost_usd": round(float(row.cost_usd), 8),
+            "share_of_tokens": round(tokens / total_tokens, 4),
+        }
+    return out
 
 
 def main() -> None:

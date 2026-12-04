@@ -33,23 +33,56 @@ Reply with a single JSON object and nothing else. Schema:
 """
 
 
+# Each stage gets only what it can use. Sending the tool catalogue to the
+# classification call was ~40% of that prompt and produced nothing.
+STAGE_INSTRUCTIONS = {
+    "classify": (
+        "STAGE=classify. Decide intent, severity and confidence only. "
+        "Return action_tool=null and action_args={}. "
+        "Keep rationale under 200 characters."
+    ),
+    "investigate": (
+        "STAGE=investigate. Choose at most one read-only tool for the next "
+        "observation, or action_tool=null when the evidence already answers. "
+        "Never choose a mutating tool here. Keep rationale under 200 characters."
+    ),
+    "plan": (
+        "STAGE=plan. Choose the single action that fixes the problem, using "
+        "action_args exactly as described in tool_schemas. Keep rationale under "
+        "300 characters."
+    ),
+    "compose": (
+        "STAGE=compose. Write the user-facing answer grounded in the evidence. "
+        "action_tool must be null."
+    ),
+}
+
+
 def build_messages(context: DecisionContext) -> list[dict[str, str]]:
     payload: dict[str, Any] = {
         "stage": context.stage,
         "user_message": context.user_message,
         "actor_role": context.role,
         "locale": context.locale,
+    }
+    optional: dict[str, Any] = {
         "intent_hint": context.intent_hint,
         "severity_hint": context.severity_hint,
         "allowed_tools": context.allowed_tools,
         "tool_schemas": context.tool_schemas,
-        "evidence": context.evidence[:6],
-        "observations": context.observations[-6:],
-        "policy_notes": [*context.policy_notes, *context.locale_notes],
-        "history": context.history[-6:],
+        "evidence": context.evidence[:5],
+        "observations": context.observations[-4:],
+        "history": context.history[-4:],
     }
+    # Empty collections are noise on every call; omitted keys cost nothing.
+    payload.update({key: value for key, value in optional.items() if value})
+    notes = [*context.policy_notes, *context.locale_notes]
+    if notes:
+        payload["policy_notes"] = notes
+    instruction = STAGE_INSTRUCTIONS.get(context.stage)
+    system = SYSTEM_PROMPT + "\n" + instruction if instruction else SYSTEM_PROMPT
     return [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": system},
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False, default=str)},
     ]
 

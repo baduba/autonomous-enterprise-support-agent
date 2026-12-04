@@ -13,6 +13,7 @@ from aesa_agent.providers.router import LLMRouter
 from aesa_core.config import Settings, get_settings
 from aesa_core.db import Database
 from aesa_core.events import InMemoryEventBus, build_event_bus
+from aesa_core.faults import FaultInjector
 from aesa_core.search import build_search_index
 from aesa_core.telemetry import (
     DB_POOL_IN_USE,
@@ -33,7 +34,18 @@ from sqlalchemy import text
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .ratelimit import RateLimitMiddleware
-from .routes import admin, analytics, approvals, audit, auth, catalog, incidents, runs, sessions
+from .routes import (
+    admin,
+    analytics,
+    approvals,
+    audit,
+    auth,
+    catalog,
+    failures,
+    incidents,
+    runs,
+    sessions,
+)
 from .seed import seed_all
 from .tasks import spawn  # noqa: F401 - re-exported for routes
 
@@ -119,6 +131,9 @@ async def lifespan(app: FastAPI):
         search_index=app.state.search_index,
         router=LLMRouter(settings),
     )
+    app.state.faults = FaultInjector(app.state.redis)
+    app.state.orchestrator.faults = app.state.faults
+    app.state.orchestrator.router.faults = app.state.faults
     app.state.orchestrator.bind_redis(app.state.redis)
     app.state.background_tasks = set()
 
@@ -177,7 +192,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(RateLimitMiddleware, settings=settings)
 
     api_prefix = "/api/v1"
-    for module in (auth, sessions, runs, approvals, incidents, audit, analytics, catalog, admin):
+    for module in (
+        auth,
+        sessions,
+        runs,
+        approvals,
+        incidents,
+        audit,
+        analytics,
+        catalog,
+        admin,
+        failures,
+    ):
         app.include_router(module.router, prefix=api_prefix)
 
     @app.exception_handler(StarletteHTTPException)

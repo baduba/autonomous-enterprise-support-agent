@@ -74,6 +74,43 @@ async def api_app(tmp_path, sandbox_transport, monkeypatch) -> AsyncIterator:
 
 
 @pytest_asyncio.fixture
+async def app_factory(tmp_path, sandbox_transport, monkeypatch) -> AsyncIterator:
+    """Cria apps com overrides de settings (ex.: Failure Lab ligado).
+
+    Cada app recebe um banco SQLite próprio para que dois cenários no mesmo teste
+    não compartilhem estado.
+    """
+    import contextlib
+
+    import aesa_agent.tools.client as client_module
+    from aesa_api.main import create_app
+
+    monkeypatch.setattr(
+        client_module,
+        "CLIENT_FACTORY",
+        lambda **kwargs: httpx.AsyncClient(transport=sandbox_transport, **kwargs),
+    )
+    stack = contextlib.AsyncExitStack()
+    counter = {"n": 0}
+
+    async def make(**overrides) -> AsyncClient:
+        counter["n"] += 1
+        directory = tmp_path / f"app{counter['n']}"
+        directory.mkdir()
+        app = create_app(_settings(directory, **overrides))
+        await stack.enter_async_context(app.router.lifespan_context(app))
+        client = AsyncClient(transport=ASGITransport(app=app), base_url="http://api", timeout=30)
+        client.app = app  # type: ignore[attr-defined]
+        await stack.enter_async_context(client)
+        return client
+
+    try:
+        yield make
+    finally:
+        await stack.aclose()
+
+
+@pytest_asyncio.fixture
 async def api(api_app) -> AsyncIterator[AsyncClient]:
     async with AsyncClient(
         transport=ASGITransport(app=api_app), base_url="http://api", timeout=30

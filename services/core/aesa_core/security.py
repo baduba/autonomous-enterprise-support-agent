@@ -101,6 +101,8 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "metrics:read",
         "kb:read",
         "admin:reset",
+        "admin:governance",
+        "admin:failures",
         "account:unlock",
         "infra:operate",
     },

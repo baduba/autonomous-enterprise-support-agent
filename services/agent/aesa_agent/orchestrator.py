@@ -663,6 +663,7 @@ class AgentOrchestrator:
                     user_message=current["user_message"],
                     role=user.role,
                     locale=user.locale,
+                    tenant_id=run.tenant_id,
                     optimise=self._optimize_prompts,
                     allowed_tools=allowed if not self._optimize_prompts else None,
                     tool_schemas=(
@@ -819,6 +820,7 @@ class AgentOrchestrator:
                         user_message=current["user_message"],
                         role=user.role,
                         locale=user.locale,
+                        tenant_id=run.tenant_id,
                         optimise=self._optimize_prompts,
                         intent_hint=current.get("intent"),
                         severity_hint=current.get("severity"),
@@ -939,6 +941,7 @@ class AgentOrchestrator:
                     user_message=current["user_message"],
                     role=user.role,
                     locale=user.locale,
+                    tenant_id=run.tenant_id,
                     optimise=self._optimize_prompts,
                     intent_hint=current.get("intent"),
                     severity_hint=current.get("severity"),

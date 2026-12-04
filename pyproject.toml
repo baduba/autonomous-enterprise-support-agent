@@ -84,6 +84,8 @@ ignore = ["S101", "B008", "SIM108"]
 "services/core/aesa_core/config.py" = ["S105"]
 # Evaluation harness: fixed sandbox credentials and report writing are intentional.
 "evaluations/*" = ["S105", "S106", "ASYNC240", "E501", "SIM117"]
+# Drill de resiliência: chama `docker` por design e usa a senha de demo local.
+"scripts/*" = ["S105", "S603", "S607", "ASYNC109", "E501"]
 
 [tool.mypy]
 python_version = "3.12"

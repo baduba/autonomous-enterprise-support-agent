@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from aesa_core.config import Settings
-from aesa_core.telemetry import PROVIDER_FAILURES
+from aesa_core.telemetry import FAULT_INJECTIONS, PROVIDER_FAILURES
 
 from .base import DecisionContext, LLMProvider, LLMReply, ProviderError
 from .cli_chat import CliChatProvider
@@ -87,6 +88,7 @@ class LLMRouter:
     def __init__(self, settings: Settings, cache: LLMCache | None = None):
         self.settings = settings
         self.cache = cache or InMemoryLLMCache()
+        self.faults: Any = None
         self._breakers: dict[str, CircuitBreaker] = {}
         self._simulated = SimulatedProvider()
         self._providers: list[LLMProvider] = self._build_providers()
@@ -160,6 +162,7 @@ class LLMRouter:
                 reply=reply, provider_name="budget-guard", degraded=True, notes=notes
             )
 
+        fault = await self._fault_profile(context)
         chain: list[str] = []
         for provider in self._providers:
             provider_key = getattr(provider, "model", provider.name)
@@ -169,14 +172,23 @@ class LLMRouter:
                 chain.append(f"{provider_key}:circuit_open")
                 continue
             key = self._cache_key(context, provider.name)
-            cached = await self.cache.get(key)
-            if cached is not None:
-                cached.usage.cached = True
-                notes.append("cache_hit")
-                return RouteResult(
-                    reply=cached, provider_name=provider.name, notes=notes, fallback_chain=chain
-                )
+            # Falha injetada nunca é servida do cache: cachear um outage faria o
+            # experimento "passar" sem exercitar o caminho de erro.
+            if fault is None:
+                cached = await self.cache.get(key)
+                if cached is not None:
+                    cached.usage.cached = True
+                    notes.append("cache_hit")
+                    return RouteResult(
+                        reply=cached,
+                        provider_name=provider.name,
+                        notes=notes,
+                        fallback_chain=chain,
+                    )
             try:
+                if fault is not None:
+                    await self._apply_fault(fault)
+                    notes.append(f"fault={fault.mode}")
                 reply = await provider.decide(context)
                 breaker.record_success()
                 await self.cache.set(key, reply, self.settings.llm_cache_ttl_seconds)
@@ -195,6 +207,35 @@ class LLMRouter:
         return RouteResult(
             reply=reply, provider_name="simulated", degraded=True, notes=notes, fallback_chain=chain
         )
+
+    async def _fault_profile(self, context: DecisionContext) -> Any:
+        """Perfil de falha do Failure Lab para o tenant do contexto, se ativo."""
+        if not getattr(self.settings, "demo_faults_enabled", False) or self.faults is None:
+            return None
+        profile = await self.faults.load(str(context.tenant_id or ""))
+        return profile if profile.active else None
+
+    async def _apply_fault(self, profile: Any) -> None:
+        """Falha injetada **dentro** do laço de providers.
+
+        Aplicar aqui é o que importa: o erro passa pelo mesmo circuito do mundo
+        real (breaker, fallback, evento `degraded`). Injetar fora do laço provaria
+        apenas que `raise` funciona.
+        """
+        mode = profile.mode
+        FAULT_INJECTIONS.labels(mode=mode).inc()
+        if mode == "slow":
+            await asyncio.sleep(min(profile.delay_ms, 60_000) / 1000)
+            return
+        if mode == "timeout":
+            await asyncio.sleep(min(profile.delay_ms or 1000, 60_000) / 1000)
+            raise ProviderError(f"injected timeout after {profile.delay_ms or 1000} ms")
+        if mode == "unavailable":
+            raise ProviderError("injected provider outage (503)")
+        if mode == "rate_limit":
+            raise ProviderError("injected provider rate limit (429)")
+        if mode == "invalid":
+            raise ProviderError("injected invalid provider payload (200 with broken JSON)")
 
     def circuit_snapshot(self) -> dict[str, Any]:
         return {

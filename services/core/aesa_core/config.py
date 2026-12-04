@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     env: str = "development"
     log_level: str = "INFO"
     demo_mode: bool = True
+    # Failure Lab: injeção de falhas controlada, só no ambiente de demonstração.
+    demo_faults_enabled: bool = False
     demo_password: str = "demo-only-ChangeMe1"
 
     database_url: str = "sqlite+aiosqlite:///./data/aesa.db"

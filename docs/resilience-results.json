@@ -1,0 +1,61 @@
+{
+  "worker-kill": {
+    "run_status": "completed",
+    "worker_back": true,
+    "evidence": "run precisa terminar sem intervenção manual",
+    "duration_s": 4.21,
+    "title": "1. Worker interrompido antes da mutação"
+  },
+  "worker-kill-after-mutation": {
+    "run_status": "completed",
+    "restarts_before": 5,
+    "restarts_after": 6,
+    "restarts_delta": 1,
+    "duplicate_detected": false,
+    "evidence": "oráculo é o restart_count do sandbox: replay com a mesma chave de idempotência devolve a resposta original sem executar de novo",
+    "duration_s": 9.07,
+    "title": "2. Worker interrompido depois da mutação e antes da confirmação"
+  },
+  "redis-restart": {
+    "run_status": "completed",
+    "redis_back": true,
+    "evidence": "o run conclui; scripts Lua são recarregados em NOSCRIPT",
+    "duration_s": 12.86,
+    "title": "5. Redis reiniciado durante o workflow"
+  },
+  "two-workers": {
+    "run_status": "completed",
+    "execute_tool_steps": 1,
+    "exactly_once": true,
+    "evidence": "claim atômico + fencing: no máximo uma execução por run",
+    "duration_s": 3.95,
+    "title": "7. Dois workers disputando o mesmo workflow"
+  },
+  "sse-reconnect": {
+    "resumed_from": 2,
+    "events_seen": 2,
+    "evidence": "replay por Last-Event-ID não duplica nem perde eventos",
+    "duration_s": 2.24,
+    "title": "10. Reconexão SSE em outra réplica"
+  },
+  "budget-restart": {
+    "run_status": "completed",
+    "open_reservations": 0.0,
+    "evidence": "reservas têm TTL e são liquidadas mesmo se a réplica reiniciar",
+    "duration_s": 0.7,
+    "title": "8. Reinício após reserva de orçamento"
+  },
+  "postgres-down": {
+    "run_status": "completed",
+    "postgres_back": true,
+    "evidence": "o run pode falhar, mas não pode corromper estado nem duplicar mutação",
+    "duration_s": 16.6,
+    "title": "6. PostgreSQL temporariamente indisponível"
+  },
+  "dlq": {
+    "dlq_depth_before": 0.0,
+    "evidence": "DLQ é persistente no Redis e inspecionável; reprocessamento via admin",
+    "duration_s": 0.08,
+    "title": "9. Reprocessamento de item da DLQ"
+  }
+}

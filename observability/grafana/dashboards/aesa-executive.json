@@ -382,7 +382,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "aesa_pending_approvals",
+          "expr": "max(aesa_pending_approvals)",
           "legendFormat": "{{instance}}"
         }
       ],

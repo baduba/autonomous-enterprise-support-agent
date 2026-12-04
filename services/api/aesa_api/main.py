@@ -18,6 +18,7 @@ from aesa_core.telemetry import (
     DB_POOL_IN_USE,
     DLQ_DEPTH,
     HTTP_LATENCY,
+    HTTP_REQUESTS,
     QUEUE_DEPTH,
     instrument_fastapi,
     instrument_httpx,
@@ -54,8 +55,11 @@ class RequestContextMiddleware:
         request_id_ctx.set(request_id)
         started = time.perf_counter()
 
+        status_code = {"code": "500"}
+
         async def send_wrapper(message):
             if message["type"] == "http.response.start":
+                status_code["code"] = str(message.get("status", 500))
                 headers = list(message.get("headers", []))
                 headers.append((b"x-request-id", request_id.encode()))
                 headers.append((b"x-content-type-options", b"nosniff"))
@@ -70,6 +74,7 @@ class RequestContextMiddleware:
         method = scope.get("method", "GET")
         elapsed = time.perf_counter() - started
         HTTP_LATENCY.labels(method=method, route=route_path).observe(elapsed)
+        HTTP_REQUESTS.labels(method=method, route=route_path, status=status_code["code"]).inc()
 
 
 @asynccontextmanager

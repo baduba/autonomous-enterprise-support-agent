@@ -45,7 +45,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "aesa_concurrent_sessions",
+          "expr": "max(aesa_concurrent_sessions)",
           "legendFormat": "{{instance}}"
         }
       ],
@@ -86,7 +86,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "aesa_sse_connections",
+          "expr": "sum(aesa_sse_connections)",
           "legendFormat": "{{instance}}"
         }
       ],
@@ -127,7 +127,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "aesa_active_runs",
+          "expr": "max(aesa_active_runs)",
           "legendFormat": "{{instance}}"
         }
       ],
@@ -168,7 +168,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "aesa_queue_depth",
+          "expr": "max(aesa_queue_depth)",
           "legendFormat": "{{instance}}"
         }
       ],
@@ -326,7 +326,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "aesa_worker_active_runs",
+          "expr": "sum(aesa_worker_active_runs)",
           "legendFormat": "{{instance}}"
         }
       ],
@@ -359,7 +359,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "aesa_db_pool_in_use",
+          "expr": "max(aesa_db_pool_in_use)",
           "legendFormat": "{{instance}}"
         }
       ],
@@ -392,7 +392,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "aesa_dlq_depth",
+          "expr": "max(aesa_dlq_depth)",
           "legendFormat": "{{instance}}"
         }
       ],

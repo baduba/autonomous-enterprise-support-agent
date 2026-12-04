@@ -100,7 +100,14 @@ async def run_case(api: AsyncClient, case: dict[str, Any], password: str) -> Cas
     run_id = accepted.json()["run_id"]
 
     detail: dict[str, Any] = {}
-    terminal = {"completed", "escalated", "failed", "blocked", "awaiting_approval"}
+    terminal = {
+        "completed",
+        "escalated",
+        "failed",
+        "blocked",
+        "awaiting_approval",
+        "awaiting_user",
+    }
     for _ in range(300):
         await asyncio.sleep(0.1)
         response = await api.get(f"/api/v1/runs/{run_id}", headers=headers)

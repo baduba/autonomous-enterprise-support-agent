@@ -6,7 +6,7 @@ from typing import Any, Literal, Protocol
 
 from aesa_core.schemas import AgentDecision, Severity
 
-Stage = Literal["classify", "plan", "compose"]
+Stage = Literal["classify", "investigate", "plan", "compose"]
 
 
 class ProviderError(RuntimeError):

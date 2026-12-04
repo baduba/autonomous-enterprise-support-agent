@@ -52,6 +52,8 @@ export function StatusBadge({ status }: { status: string }) {
     running: "default",
     in_progress: "default",
     awaiting_approval: "warning",
+    awaiting_user: "warning",
+    awaiting_human: "warning",
     pending: "warning",
     degraded: "warning",
     open: "warning",

@@ -464,33 +464,39 @@ class AgentOrchestrator:
         async def investigate(state: AgentState):
             async def impl(current: AgentState):
                 tool_ctx = self._tool_context(run, user, session, sandbox)
-                plan: list[tuple[str, dict[str, Any]]] = []
-                intent = current.get("intent")
-                if intent == Intent.account_locked.value:
-                    target = _extract_email(current["user_message"]) or user.email
-                    plan = [
-                        ("get_user_identity", {"email": target}),
-                        ("get_account_status", {"username": target.split("@")[0]}),
-                    ]
-                elif intent == Intent.app_down.value:
-                    plan = [
-                        ("get_service_status", {"service": "payments-api"}),
-                        (
-                            "query_infrastructure_metrics",
-                            {"service": "payments-api", "minutes": 30},
-                        ),
-                        (
-                            "query_application_logs",
-                            {"service": "payments-api", "level": "ERROR", "limit": 20},
-                        ),
-                    ]
-                elif intent == Intent.disk_full.value:
-                    plan = [("get_disk_usage", {"host": "srv-app-01"})]
-                elif intent == Intent.vpn_access.value:
-                    plan = [("get_service_status", {"service": "vpn-gateway"})]
-
                 observations = list(current.get("observations", []))
-                for tool_name, args in plan[:3]:
+                read_tools = [
+                    name
+                    for name in tools_for_role(user.role)
+                    if TOOL_SPECS[name].risk.value == "read" and not TOOL_SPECS[name].mutates_state
+                ]
+                executed: list[str] = []
+                rationale: list[str] = []
+
+                # The same bounded loop drives both providers: the model proposes the next
+                # read step, sees the result, and decides whether to continue. It may never
+                # propose a write here — those come later, through the policy engine.
+                for _ in range(self.settings.max_investigation_steps):
+                    context = DecisionContext(
+                        stage="investigate",
+                        user_message=current["user_message"],
+                        role=user.role,
+                        locale=user.locale,
+                        intent_hint=current.get("intent"),
+                        severity_hint=current.get("severity"),
+                        evidence=current.get("evidence", []),
+                        observations=observations,
+                        allowed_tools=read_tools,
+                        history=current.get("history", []),
+                    )
+                    route = await self.router.decide(context)
+                    await self._record_usage(session, current, route.reply, "investigate")
+                    decision = route.reply.decision
+                    tool_name = decision.action_tool
+                    if not tool_name or tool_name not in read_tools or tool_name in executed:
+                        rationale.append(decision.rationale)
+                        break
+                    args = decision.action_args
                     await self._emit(
                         run.id,
                         "tool.started",
@@ -502,9 +508,12 @@ class AgentOrchestrator:
                         status="ok" if result.ok else "error",
                         risk=TOOL_SPECS[tool_name].risk.value,
                     ).inc()
+                    executed.append(tool_name)
+                    rationale.append(decision.rationale)
                     observations.append(
                         {
                             "tool": tool_name,
+                            "args": sanitize_args(args),
                             "ok": result.ok,
                             "summary": result.summary,
                             "data": result.data if result.ok else {"error": result.error},
@@ -522,6 +531,7 @@ class AgentOrchestrator:
                             "error": result.error,
                         },
                     )
+
                 evidence = list(current.get("evidence", []))
                 for observation in observations:
                     if observation.get("ok"):
@@ -532,17 +542,22 @@ class AgentOrchestrator:
                                 "summary": truncate(observation["summary"], 300),
                             }
                         )
+                sufficient = any(observation.get("ok") for observation in observations)
                 return (
                     {
                         "observations": observations,
                         "evidence": evidence,
+                        "evidence_sufficient": bool(current.get("evidence_sufficient"))
+                        or sufficient,
                         "notes": [
                             *current.get("notes", []),
-                            f"investigated with {len(plan)} read tools",
+                            f"investigated with {len(executed)} read tools: "
+                            f"{', '.join(executed) or 'none'}",
                         ],
                     },
-                    f"{len(plan)} read tools executed during investigation",
-                    {"tools": [name for name, _ in plan]},
+                    f"{len(executed)} read tools executed during investigation"
+                    + (f" ({', '.join(executed)})" if executed else ""),
+                    {"tools": executed, "rationale": [item[:160] for item in rationale if item]},
                 )
 
             return await self._step(run, session, state, "investigate", "t1_diagnostics", impl)
@@ -1024,6 +1039,8 @@ class AgentOrchestrator:
 
                 if blocked:
                     outcome = RunStatus.blocked.value
+                elif current.get("needs_user_input") and not action_tool:
+                    outcome = RunStatus.awaiting_user.value
                 elif mutated and passed or action_tool is None and current.get("resolution"):
                     outcome = RunStatus.completed.value
                 elif not passed:
@@ -1032,7 +1049,7 @@ class AgentOrchestrator:
                     outcome = RunStatus.completed.value
 
                 incident_ref = current.get("incident_ref")
-                if outcome == RunStatus.escalated.value or blocked:
+                if outcome in {RunStatus.escalated.value, RunStatus.blocked.value}:
                     severity = current.get("severity", "P3")
                     if incident_ref is None:
                         created = await self.executor.execute(
@@ -1068,6 +1085,11 @@ class AgentOrchestrator:
                         )
 
                 resolution_text = current.get("resolution") or ""
+                if outcome == RunStatus.awaiting_user.value and not resolution_text:
+                    resolution_text = (
+                        "Preciso de mais informações para continuar com segurança. "
+                        "Pode confirmar o identificador do recurso afetado?"
+                    )
                 if outcome == RunStatus.escalated.value:
                     ticket_note = f" como {incident_ref}" if incident_ref else ""
                     resolution_text = (f"{resolution_text} " if resolution_text else "") + (

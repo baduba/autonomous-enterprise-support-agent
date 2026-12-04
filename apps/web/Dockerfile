@@ -15,7 +15,9 @@ RUN npm run build
 
 FROM node:22-alpine AS runner
 WORKDIR /app
-ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000
+# Next standalone binds to HOSTNAME; without 0.0.0.0 it listens only on the
+# container IP and every localhost health probe fails.
+ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0
 RUN addgroup -g 10001 aesa && adduser -u 10001 -G aesa -S aesa
 COPY --from=builder /app/public ./public
 COPY --from=builder --chown=aesa:aesa /app/.next/standalone ./

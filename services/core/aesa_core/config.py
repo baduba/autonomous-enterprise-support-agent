@@ -44,7 +44,12 @@ class Settings(BaseSettings):
 
     llm_mode: str = "simulated"  # simulated | litellm | cli
     llm_cli_command: str = ""
-    llm_cli_timeout_seconds: int = 60
+    llm_cli_timeout_seconds: int = 120
+    llm_cli_model: str = "cli/console"
+    # Console CLIs rarely publish per-token pricing. Set these to the plan's
+    # effective rate so reported cost is real instead of silently zero.
+    llm_cli_input_usd_per_million: float = 0.0
+    llm_cli_output_usd_per_million: float = 0.0
     llm_fallback_models: str = "openai/gpt-4o-mini"
     llm_allowed_models: str = "openai/gpt-4o-mini,anthropic/claude-3-5-haiku-latest"
     llm_cache_ttl_seconds: int = 900
@@ -68,6 +73,7 @@ class Settings(BaseSettings):
     rate_limit_requests: int = 120
     rate_limit_window_seconds: int = 60
     max_agent_iterations: int = 8
+    max_investigation_steps: int = 3
     workflow_timeout_seconds: float = 90.0
     approval_ttl_seconds: int = 900
 

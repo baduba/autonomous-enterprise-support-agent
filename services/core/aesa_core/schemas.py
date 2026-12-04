@@ -19,6 +19,7 @@ class RunStatus(StrEnum):
     running = "running"
     awaiting_approval = "awaiting_approval"
     awaiting_human = "awaiting_human"
+    awaiting_user = "awaiting_user"
     completed = "completed"
     escalated = "escalated"
     failed = "failed"
@@ -242,6 +243,8 @@ class AgentDecision(BaseModel):
     action_args: dict[str, Any] = Field(default_factory=dict)
     resolution_message: str | None = None
     evidence_needed: list[str] = Field(default_factory=list)
+    # True when the agent needs information only the requester can provide.
+    needs_user_input: bool = False
 
 
 class WorkflowStateOut(BaseModel):

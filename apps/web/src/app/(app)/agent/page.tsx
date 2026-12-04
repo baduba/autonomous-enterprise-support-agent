@@ -26,7 +26,7 @@ import { useI18n } from "@/lib/i18n";
 import { useRunStream } from "@/lib/sse";
 import { cn } from "@/lib/utils";
 
-const TERMINAL = new Set(["completed", "escalated", "failed", "blocked"]);
+const TERMINAL = new Set(["completed", "escalated", "failed", "blocked", "awaiting_user"]);
 
 interface TimelineItem {
   key: string;

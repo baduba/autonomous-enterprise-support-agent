@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from typing import Any
 
 from aesa_core.schemas import AgentDecision, Intent, Severity
 
@@ -153,6 +154,8 @@ class SimulatedProvider:
         started = time.perf_counter()
         if context.stage == "classify":
             decision = self._classify(context)
+        elif context.stage == "investigate":
+            decision = self._investigate(context)
         elif context.stage == "plan":
             decision = self._plan(context)
         else:
@@ -171,6 +174,55 @@ class SimulatedProvider:
             simulated=True,
         )
         return LLMReply(decision=decision, usage=usage, raw={"provider": self.name})
+
+    def _investigate(self, context: DecisionContext) -> AgentDecision:
+        """Return the next read step of the deterministic plan, or None when done.
+
+        The orchestrator uses the same loop for every provider, so the simulated
+        provider has to answer "what is the next read tool?" instead of returning a
+        whole plan at once.
+        """
+        intent = Intent(context.intent_hint or Intent.unknown)
+        email = extract_email(context.user_message) or ""
+        username = email.split("@")[0] if email else ""
+        plans: dict[Intent, list[tuple[str, dict[str, Any]]]] = {
+            Intent.account_locked: [
+                ("get_user_identity", {"email": email}),
+                ("get_account_status", {"username": username}),
+            ],
+            Intent.app_down: [
+                ("get_service_status", {"service": "payments-api"}),
+                ("query_infrastructure_metrics", {"service": "payments-api", "minutes": 30}),
+                (
+                    "query_application_logs",
+                    {"service": "payments-api", "level": "ERROR", "limit": 20},
+                ),
+            ],
+            Intent.disk_full: [("get_disk_usage", {"host": "srv-app-01"})],
+            Intent.vpn_access: [("get_service_status", {"service": "vpn-gateway"})],
+        }
+        done = {observation.get("tool") for observation in context.observations}
+        allowed = set(context.allowed_tools)
+        for tool_name, args in plans.get(intent, []):
+            if tool_name in done or tool_name not in allowed:
+                continue
+            if tool_name == "get_user_identity" and not email:
+                continue
+            return AgentDecision(
+                intent=intent,
+                severity=severity_for(intent, context.user_message),
+                confidence=0.8,
+                rationale=f"Plano determinístico: próximo passo de leitura é {tool_name}.",
+                action_tool=tool_name,
+                action_args=args,
+            )
+        return AgentDecision(
+            intent=intent,
+            severity=severity_for(intent, context.user_message),
+            confidence=0.8,
+            rationale="Plano de leitura concluído; há evidência suficiente para decidir.",
+            action_tool=None,
+        )
 
     def _classify(self, context: DecisionContext) -> AgentDecision:
         intent, confidence, matched = detect_intent(context.user_message)

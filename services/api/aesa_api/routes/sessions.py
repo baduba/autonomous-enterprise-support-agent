@@ -193,7 +193,14 @@ async def post_message(
 
     orchestrator = request.app.state.orchestrator
     if settings.run_dispatch == "queue" and request.app.state.redis is not None:
-        await request.app.state.redis.rpush("aesa:runs", run.id)
+        # Wake-up signal only: the durable queue is `workflow_runs.status='queued'`.
+        # The list is bounded so it can never grow without limit (it did: 1075
+        # stale ids were sitting there while the real queue was empty).
+        pipe = request.app.state.redis.pipeline()
+        pipe.rpush("aesa:runs", run.id)
+        pipe.ltrim("aesa:runs", -1000, -1)
+        pipe.expire("aesa:runs", 3600)
+        await pipe.execute()
     else:
         spawn(request.app, orchestrator.start_run(run.id))
     return ChatAccepted(run_id=run.id, session_id=chat.id, message_id=message.id, status=run.status)

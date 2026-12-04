@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import tempfile
 import time
 from collections import Counter, defaultdict
@@ -453,6 +454,9 @@ async def evaluate(
         run_dispatch="inline",
         # A console LLM needs more headroom than the deterministic double.
         workflow_timeout_seconds=300.0 if mode == "real" else 90.0,
+        # AESA_PROMPT_OPTIMIZATIONS=0 reproduces the pre-optimization prompt so the
+        # before/after comparison runs on the same cases with the same code.
+        prompt_optimizations=os.environ.get("AESA_PROMPT_OPTIMIZATIONS", "1") != "0",
     )
     sandbox_app = create_sandbox(settings)
     transport = ASGITransport(app=sandbox_app)

@@ -4,6 +4,20 @@ Este documento separa três coisas que costumam ser confundidas: o que foi
 **medido**, o que os números **implicam** e o que precisa **mudar** antes do alvo de
 4.000 sessões concorrentes.
 
+## 0. Vocabulário de evidência
+
+Todo número neste repositório carrega um rótulo:
+
+| Rótulo | Significado | Exemplo |
+|---|---|---|
+| **medido** | produzido por execução registrada, com comando e hardware | 1 287 conversas em 90 s a 50 VUs |
+| **derivado** | aritmética sobre números medidos | 12,9 conversas/s = 1287/100 s |
+| **estimado** | premissa explícita, sem execução | 50 MB por run com LLM real |
+| **simulado** | provider determinístico, mede a plataforma e não o modelo | tokens do `report-simulated.json` |
+| **projetado** | extrapolação declarada | 107 runs simultâneos para 4 000 sessões |
+
+Nenhum número rotulado como estimado ou projetado é apresentado como resultado.
+
 ## 1. Linha de base medida
 
 | Métrica | Medido com 10 VUs | Observação |
@@ -32,15 +46,34 @@ Detalhes e as quatro execuções em [benchmarks/RESULTS.md](../benchmarks/RESULT
 | Redis | 1 stream + buffer de 500 eventos | buffer hoje em processo |
 | Chamadas ao sandbox | 2–5 por run | diagnóstico + mutação + leitura de verificação |
 
-## 3. O que o alvo implica
+## 3. O que o alvo implica (projeção, não medição)
 
-4.000 sessões concorrentes ≈ 4.000 workflows em voo. Com um modelo real a 3–8 s por
-decisão e 3 decisões por run:
+Três confusões que precisam ser desfeitas antes de qualquer conta:
 
-- 4.000 × 50 MB (contexto maior, estado maior) ≈ **200 GB de RAM**, viável com
-  20–40 pods de worker com 8 slots cada;
-- o gargalo **não é CPU**: é a cadeia de auditoria (escritor único por tenant) e o
-  orçamento de conexões do banco.
+1. **4.000 sessões simultâneas não são 4.000 workflows simultâneos.** Uma sessão é
+   uma conversa aberta; um workflow é um run em execução. Na nossa medição, 50 VUs
+   geraram ~93 req/s e 12,9 conversas/s, mas apenas **algumas dezenas de runs
+   simultâneos** em voo, porque cada run dura ~0,5 s no provider simulado. A razão
+   entre sessões e workflows é `duração_do_run / intervalo_entre_mensagens` — não é
+   1:1 e não é constante.
+2. **Slots de worker não se somam a sessões.** Com 8 slots por processo, 4.000
+   workflows *simultâneos* exigiriam **500 slots ocupados**, ou seja ~63 processos de
+   worker — não "20 a 40 pods". A conta anterior neste documento estava errada.
+3. **Memória escala por run em voo, não por sessão conectada.** ~10–25 MB por run
+   medido no simulado; com contexto de LLM real, 50 MB é uma estimativa razoável.
+   4.000 runs em voo × 50 MB = **200 GB de RAM** (estimativa, não medição).
+
+A conversão honesta é:
+
+```
+runs_simultaneos = sessoes_ativas × (duracao_media_do_run / intervalo_medio_entre_mensagens)
+slots_de_worker  = runs_simultaneos
+processos_worker = ceil(runs_simultaneos / AESA_WORKER_CONCURRENCY)
+```
+
+Cenário plausível de escritório: 4.000 sessões, uma mensagem a cada 5 minutos,
+run de 8 s com LLM real → `4000 × (8 / 300) ≈ 107` runs simultâneos → 14 processos
+de worker. **É uma projeção com premissas explícitas**, não capacidade comprovada.
 
 ## 4. Gargalos estruturais, na ordem em que aparecem
 
@@ -53,8 +86,10 @@ decisão e 3 decisões por run:
    `max_connections`. *Correção:* PgBouncer em transaction pooling.
 3. **Buffer SSE em processo.** Replay só funciona se o mesmo processo atender a
    reconexão. *Correção:* mover para Redis streams atrás da interface `EventBus`.
-4. **Réplica única de worker.** A vazão escala linearmente com réplicas porque o
-   claim é `UPDATE ... RETURNING` atômico — já comprovado pelo teste de claim.
+4. **Réplicas de worker.** O claim é `UPDATE ... RETURNING` atômico (testado), então
+   não há execução dupla — mas o ganho **não é linear**. Medido: 1 → 2 réplicas
+   rendeu **+27% de conversas e −37% no p95 do run** a 50 VUs, porque API e gerador
+   disputam o mesmo host. Escalar worker ajuda; afirmar "linear" seria inventar.
 5. **Rate limiter em processo.** Com N réplicas o limite por principal vira N × 120.
    *Correção:* contadores no Redis.
 

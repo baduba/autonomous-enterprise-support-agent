@@ -14,7 +14,7 @@ quando uma cifra é projeção, está dito explicitamente.
 | Pool do banco | `pool_size=10`, `max_overflow=20` por processo |
 | LLM | `llm_mode=simulated` — mede a **plataforma**, não o modelo |
 | Gerador | k6 no mesmo host (concorre por CPU; teste real usa host separado) |
-| Commit | `291b854` (runs em fila) e `3f7285e` (runs inline) |
+| Commit | `291b854` (linhas 1–4), fase 3 (linhas 5–10, após otimizações de prompt) |
 
 Reproduzir:
 
@@ -36,6 +36,40 @@ k6 run -e BASE_URL=http://localhost:8080/api/v1 -e STAGE=10 -e DURATION=2m \
   estado terminal). **Run p95** inclui a granularidade de 500 ms do poll, então é
   limite superior. **Pausados** = runs parando corretamente em `awaiting_approval`.
 - Linhas 1–2: `AESA_RUN_DISPATCH=inline`. Linhas 3–4: `AESA_RUN_DISPATCH=queue`.
+
+## Fase 3 — matriz de carga (até 50 VUs, com aborto automático)
+
+Máquina no momento da execução: 12 vCPU, 15 GiB disponíveis, load average ~4,3
+(outros projetos ativos). AESA em ~540 MB de RSS somando todos os containers.
+Limitador por principal **elevado** (senão mede-se o guardrail, não a plataforma);
+o aborto automático estava armado (`abortOnFail` em erro e p95, mais guarda de fila).
+
+| # | Dimensão medida | Carga | Iterações | Req/s | Erros | p50 | p95 | p99 | Run p95 | Completed | Pausados |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 5 | Sessões autenticadas + workflows | 10 VUs, 90 s | 262 | 9,6 | 0% | 16,3 ms | 40,8 ms | 63,8 ms | 552 ms | 94,3% | 5,7% |
+| 6 | Sessões autenticadas + workflows | rampa 25→50, 90 s | 1 287 | 93 | 0% | 12,6 ms | 46,0 ms | 102,7 ms | 4 767 ms | 94,3% | 5,7% |
+| 7 | Conexões SSE simultâneas | 50 streams | 50 streams | — | 0% | — | 4 393 ms | — | — | — | — |
+| 8 | Throughput com 1 worker | rampa 25→50, 60 s | 1 009 | 103 | 0% | — | 54,0 ms | — | 4 181 ms | 94,3% | 5,7% |
+| 9 | Throughput com 2 workers | rampa 25→50, 60 s | 1 285 | 101 | 0% | — | 74,8 ms | — | 2 646 ms | 95,0% | 5,0% |
+| 10 | Guardrail (limitador padrão 120/min) | 10 VUs, 90 s | 137 (abortou) | — | 10,3% (429) | 9,0 ms | 32,0 ms | 55,8 ms | 531 ms | 90,2% | 9,8% |
+
+Leituras que a matriz permite fazer (sem extrapolar):
+
+- **Vazão cresce com VUs até 50**: 262 → 1 287 conversas (+391%) com p95 de API
+  subindo de 41 ms para 46 ms. A latência de ponta a ponta do workflow (p95) vai de
+  0,55 s para 4,8 s: o custo aparece na **espera de fila**, não no processamento.
+- **Duas réplicas de worker**: +27% de conversas e **−37% no p95 do run**
+  (4 181 → 2 646 ms). Não é linear porque gerador e API disputam o mesmo host — o
+  experimento mostra a direção e o limite do ambiente, não uma constante.
+- **SSE**: 50 streams simultâneos, zero falha. A duração do stream é a duração do
+  run (mediana ~1 s, p95 ~4,4 s), porque o servidor **fecha a conexão no estado
+  terminal** — de propósito. Logo "conexões abertas" não é uma métrica de
+  capacidade independente aqui; é consequência da duração do workflow.
+- **O guardrail é o primeiro teto real**: com o limitador padrão, 10 VUs já abortam
+  em 429 depois de 15 s. Ordem de grandeza: 120 req/min por principal comporta ~1
+  conversa a cada 3 s por usuário.
+- **Aborto automático funcionou** duas vezes (fila acima de 40 no primeiro teste e
+  taxa de 429 na linha 10), sem precisar de intervenção manual.
 
 ## O que cada execução mediu
 

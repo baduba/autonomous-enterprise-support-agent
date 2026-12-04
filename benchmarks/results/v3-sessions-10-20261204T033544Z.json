@@ -1,0 +1,17 @@
+{
+  "stage": "10",
+  "duration": "90s",
+  "poll_ms": 500,
+  "vus_max": 10,
+  "iterations": 137,
+  "requests": 390,
+  "http_req_duration_p50": 9.038158500000002,
+  "http_req_duration_p95": 32.00353234999999,
+  "http_req_duration_p99": 55.767784260000006,
+  "http_req_failed_rate": 0.10256410256410256,
+  "run_latency_p95": 530.9,
+  "run_completed_rate": 0.9019607843137255,
+  "run_failed_rate": 0,
+  "run_paused_rate": 0.09803921568627451,
+  "rate_limited": 40
+}

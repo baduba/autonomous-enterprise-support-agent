@@ -179,6 +179,7 @@ class AgentOrchestrator:
         self._sandbox_factory = sandbox_client_factory
         self._seq: dict[str, int] = {}
         self._started: dict[str, float] = {}
+        self._optimize_prompts = settings.prompt_optimizations
         self.cache = DecisionCache(
             ttl_seconds=self.settings.decision_cache_ttl_seconds,
             max_entries=self.settings.decision_cache_max_entries,
@@ -263,7 +264,7 @@ class AgentOrchestrator:
             cache_key_text = context.user_message
             cached_decision = (
                 None
-                if budget_exceeded
+                if budget_exceeded or not self._optimize_prompts
                 else self.cache.get(str(state.get("tenant_id")), context.stage, cache_key_text)
             )
             if cached_decision is not None:
@@ -309,7 +310,7 @@ class AgentOrchestrator:
                 }
             )
         await self._record_usage(session, state, reply, context.stage)
-        if not budget_exceeded and not reply.usage.cached:
+        if self._optimize_prompts and not budget_exceeded and not reply.usage.cached:
             self.cache.put(
                 str(state.get("tenant_id")),
                 context.stage,
@@ -524,12 +525,16 @@ class AgentOrchestrator:
                 )
                 force_failure = current.get("fault_mode") == "provider"
                 # Classification decides intent/severity only: sending the tool
-                # catalogue here was pure input cost.
+                # catalogue here was pure input cost. The kill switch restores the
+                # previous shape so the A/B comparison stays reproducible.
+                allowed = tools_for_role(user.role)
                 context = DecisionContext(
                     stage="classify",
                     user_message=current["user_message"],
                     role=user.role,
                     locale=user.locale,
+                    allowed_tools=allowed if not self._optimize_prompts else None,
+                    tool_schemas=tool_schemas(allowed) if not self._optimize_prompts else None,
                     history=current.get("history", []),
                 )
                 route = await self._decide(
@@ -670,7 +675,11 @@ class AgentOrchestrator:
                 for _ in range(self.settings.max_investigation_steps):
                     # Early stopping: a second and third read call only adds tokens
                     # when the evidence already answers the question.
-                    if observations and current.get("evidence_sufficient"):
+                    if (
+                        self._optimize_prompts
+                        and observations
+                        and current.get("evidence_sufficient")
+                    ):
                         break
                     context = DecisionContext(
                         stage="investigate",
@@ -712,8 +721,12 @@ class AgentOrchestrator:
                             "ok": result.ok,
                             # Compacted: the model needs the decision-relevant fields,
                             # not the whole sandbox payload, on every later call.
-                            "data": compact_payload(
-                                result.data if result.ok else {"error": result.error}
+                            "data": (
+                                compact_payload(
+                                    result.data if result.ok else {"error": result.error}
+                                )
+                                if self._optimize_prompts
+                                else (result.data if result.ok else {"error": result.error})
                             ),
                             "summary": truncate(result.summary or "", 240),
                         }
@@ -764,7 +777,11 @@ class AgentOrchestrator:
         async def select_action(state: AgentState):
             async def impl(current: AgentState):
                 role_tools = tools_for_role(user.role)
-                schemas = schemas_for_intent(current.get("intent"), role_tools)
+                schemas = (
+                    schemas_for_intent(current.get("intent"), role_tools)
+                    if self._optimize_prompts
+                    else tool_schemas(role_tools)
+                )
                 context = DecisionContext(
                     stage="plan",
                     user_message=current["user_message"],

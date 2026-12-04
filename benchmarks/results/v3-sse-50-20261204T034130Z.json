@@ -1,0 +1,9 @@
+{
+  "scenario": "sse_connections",
+  "connections": 50,
+  "hold": "60s",
+  "streams_opened": 50,
+  "stream_seconds_p95": 6.1304,
+  "http_req_duration_p95": 4393.28683875,
+  "http_req_failed_rate": 0
+}

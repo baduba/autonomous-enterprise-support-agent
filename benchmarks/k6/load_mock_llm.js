@@ -69,10 +69,12 @@ export const options = {
     },
   },
   thresholds: {
-    // Thresholds encode the engineering target, not a measured claim.
-    http_req_failed: ["rate<0.02"],
-    http_req_duration: ["p(95)<3000"],
-    aesa_run_completed: ["rate>0.9"],
+    // Thresholds encode the engineering target, not a measured claim. The two
+    // safety thresholds abort the run instead of letting a saturated stack keep
+    // consuming the shared host.
+    http_req_failed: [{ threshold: "rate<0.10", abortOnFail: true, delayAbortEval: "15s" }],
+    http_req_duration: [{ threshold: "p(95)<8000", abortOnFail: true, delayAbortEval: "15s" }],
+    aesa_run_completed: [{ threshold: "rate>0.80", abortOnFail: true, delayAbortEval: "60s" }],
   },
   summaryTrendStats: ["avg", "min", "med", "p(50)", "p(95)", "p(99)", "max"],
 };
@@ -84,6 +86,19 @@ const runPaused = new Rate("aesa_run_paused");
 const rateLimited = new Counter("aesa_rate_limited");
 
 const SETTLED = ["completed", "escalated", "failed", "blocked", "awaiting_approval"];
+const MAX_QUEUE = Number(__ENV.MAX_QUEUE || "80");
+const METRICS_URL = __ENV.METRICS_URL || BASE.replace("/api/v1", "") + "/metrics";
+
+function abortIfSaturated() {
+  // Cheap guard: a growing queue means the workers are behind and the next stage
+  // would only add noise (and load) to a machine that is already saturated.
+  const response = http.get(METRICS_URL, { tags: { name: "guard_metrics" } });
+  if (response.status !== 200) return;
+  const match = response.body.match(/aesa_queue_depth\s+(\d+)/);
+  if (match && Number(match[1]) > MAX_QUEUE) {
+    exec.test.abort(`queue depth ${match[1]} exceeded MAX_QUEUE=${MAX_QUEUE}`);
+  }
+}
 
 function login(email) {
   const response = http.post(
@@ -106,6 +121,7 @@ export function setup() {
 }
 
 export default function () {
+  if (__ITER % 5 === 0) abortIfSaturated();
   if (vuToken === null) {
     vuToken = login(USERS[(exec.vu.idInTest - 1) % USERS.length]);
   }

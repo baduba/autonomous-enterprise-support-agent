@@ -42,7 +42,15 @@ class Settings(BaseSettings):
     sandbox_database_url: str = "sqlite+aiosqlite:///./data/sandbox.db"
     sandbox_timeout_seconds: float = 10.0
 
-    llm_mode: str = "simulated"  # simulated | litellm | cli
+    llm_mode: str = "simulated"  # simulated | litellm | cli | openai
+    # OpenAI-compatible gateway (OpenAI, Azure-compatible, Gemini compat, vLLM,
+    # Ollama, or the local mock used by the tests). Never required for the demo.
+    llm_base_url: str = "https://api.openai.com/v1"
+    llm_api_key: str = ""
+    llm_auth_header: str = "Authorization"
+    llm_auth_prefix: str = "Bearer "
+    llm_max_retries: int = 2
+    llm_retry_base_seconds: float = 0.5
     llm_cli_command: str = ""
     llm_cli_timeout_seconds: int = 120
     llm_cli_model: str = "cli/console"
@@ -77,10 +85,17 @@ class Settings(BaseSettings):
     # A single worker used to execute one run at a time, which capped throughput at
     # a few runs per second no matter how many API replicas existed.
     worker_concurrency: int = 8
+    # A run left `running` for longer than this is considered abandoned (worker
+    # died mid-flight) and is requeued by the sweeper.
+    stale_run_seconds: int = 900
+    stale_run_sweep_seconds: int = 60
     rate_limit_requests: int = 120
     rate_limit_window_seconds: int = 60
     max_agent_iterations: int = 8
     max_investigation_steps: int = 3
+    # Kill switch for the prompt/token optimizations: turning it off restores the
+    # pre-optimization prompt shape, which is how the A/B evidence is produced.
+    prompt_optimizations: bool = True
     # Exact (not semantic) classification cache: short TTL, tenant-scoped key.
     decision_cache_ttl_seconds: float = 600.0
     decision_cache_max_entries: int = 512

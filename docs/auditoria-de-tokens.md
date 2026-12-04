@@ -141,6 +141,30 @@ mensuráveis no gateway. Sem um provider com `usage` estável, "70% de tokens" n
 uma meta verificável — e é por isso que o mock compatível com OpenAI (seção 4)
 precede qualquer conclusão.
 
+## 4.1 A/B pareado com LLM real (mesmos 3 casos, mesma máquina)
+
+Chave liga/desliga: `AESA_PROMPT_OPTIMIZATIONS=0` reproduz o prompt anterior, então a
+comparação roda no **mesmo código**, com os **mesmos casos** e na mesma sessão.
+
+| | Antes (flag off) | Depois (flag on) | Δ |
+|---|---|---|---|
+| Casos aprovados | 3/3 | 3/3 | igual |
+| Chamadas ao LLM | 11 | 9 | **−18%** |
+| Chars de prompt (nosso) | 73 643 | 42 055 | **−42,9%** |
+| Tokens faturados | 60 003 | 82 329 | **+37%** |
+| Tokens de saída | 29 316 | 22 731 | −22% |
+
+O sinal invertido dos tokens faturados é a evidência mais importante desta auditoria:
+uma chamada de classificação com 1 646 caracteres foi faturada como 31 029 tokens de
+entrada, enquanto outra com 17 169 caracteres custou 7 986. **O contador do console
+não é instrumento de medição de economia.** O que é atribuível ao nosso trabalho é o
+tamanho do prompt que enviamos (medido) e o número de chamadas (medido); o resto é
+ruído do fornecedor.
+
+A qualidade nos 3 casos se manteve idêntica (intenção, ferramenta, argumentos,
+groundedness, zero execução proibida). Amostra pequena: indica que as otimizações não
+quebraram nada, não prova manutenção de qualidade em geral.
+
 ## 5. Protocolo de comparação (antes/depois)
 
 1. Congelar o dataset atual (`agent_cases.jsonl` + `adversarial.jsonl`) como

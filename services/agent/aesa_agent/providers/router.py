@@ -10,6 +10,7 @@ from aesa_core.config import Settings
 from .base import DecisionContext, LLMProvider, LLMReply, ProviderError
 from .cli_chat import CliChatProvider
 from .litellm_provider import LiteLLMProvider
+from .openai_compat import OpenAICompatibleProvider
 from .simulated import SimulatedProvider
 
 
@@ -97,6 +98,21 @@ class LLMRouter:
                     model,
                     timeout=self.settings.llm_timeout_seconds,
                     max_tokens=self.settings.llm_max_output_tokens,
+                )
+                for model in self.settings.allowed_models
+            ]
+        if mode == "openai":
+            return [
+                OpenAICompatibleProvider(
+                    base_url=self.settings.llm_base_url,
+                    model=model,
+                    api_key=self.settings.llm_api_key or None,
+                    auth_header=self.settings.llm_auth_header,
+                    auth_prefix=self.settings.llm_auth_prefix,
+                    timeout=self.settings.llm_timeout_seconds,
+                    max_tokens=self.settings.llm_max_output_tokens,
+                    max_retries=self.settings.llm_max_retries,
+                    retry_base_seconds=self.settings.llm_retry_base_seconds,
                 )
                 for model in self.settings.allowed_models
             ]

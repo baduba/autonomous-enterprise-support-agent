@@ -27,6 +27,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from sqlalchemy import text
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .ratelimit import RateLimitMiddleware
@@ -214,10 +215,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             DB_POOL_IN_USE.set(request.app.state.db.engine.pool.checkedout())
         except Exception:  # noqa: BLE001
             DB_POOL_IN_USE.set(0)
-        redis = request.app.state.redis
-        if redis is not None:
-            with contextlib.suppress(Exception):
-                QUEUE_DEPTH.set(int(await redis.llen("aesa:runs")))
+        with contextlib.suppress(Exception):
+            # Truth: durable queued runs, not the Redis wake-up list.
+            async with request.app.state.db.session() as queue_session:
+                queued = (
+                    await queue_session.execute(
+                        text("SELECT count(*) FROM workflow_runs WHERE status = 'queued'")
+                    )
+                ).scalar_one()
+            QUEUE_DEPTH.set(int(queued))
         return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/api/v1/config")

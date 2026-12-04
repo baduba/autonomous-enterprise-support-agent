@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
+from datetime import UTC, datetime, timedelta
 
 from aesa_agent.orchestrator import AgentOrchestrator
 from aesa_agent.providers.router import LLMRouter
@@ -11,7 +13,7 @@ from aesa_core.events import build_event_bus
 from aesa_core.models import WorkflowRun
 from aesa_core.search import build_search_index
 from aesa_core.telemetry import WORKER_ACTIVE
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("aesa.worker")
@@ -62,6 +64,50 @@ async def consume_once(settings, db: Database, orchestrator: AgentOrchestrator) 
     return len(run_ids)
 
 
+async def recover_stale_runs(settings, db: Database) -> int:
+    """Requeue runs abandoned by a worker that died mid-execution.
+
+    A run is only "abandoned" when it has been `running` for longer than the
+    configured threshold: the worker claims by flipping the status, so a crash
+    leaves it `running` forever with nobody holding it.
+    """
+    threshold = max(60, settings.stale_run_seconds)
+    async with db.session() as session:
+        result = await session.execute(
+            text(
+                "UPDATE workflow_runs SET status = 'queued' "
+                "WHERE status = 'running' "
+                "AND started_at < :cutoff "
+                "RETURNING id"
+            ),
+            {"cutoff": datetime.now(UTC) - timedelta(seconds=threshold)},
+        )
+        recovered = [row[0] for row in result.all()]
+        await session.commit()
+    if recovered:
+        logger.warning("requeued %d abandoned run(s): %s", len(recovered), ", ".join(recovered[:5]))
+    return len(recovered)
+
+
+async def wait_for_work(settings, db: Database) -> int:
+    """Block until a wake signal arrives or the poll interval elapses."""
+    redis_url = settings.redis_url
+    if not redis_url:
+        await asyncio.sleep(0.5)
+        return 0
+    try:
+        import redis.asyncio as aioredis
+
+        client = aioredis.from_url(redis_url, decode_responses=True)
+        try:
+            await client.blpop(["aesa:runs"], timeout=1)
+        finally:
+            await client.aclose()
+    except Exception:  # noqa: BLE001 - redis is optional; polling still works
+        await asyncio.sleep(0.5)
+    return 0
+
+
 async def main() -> None:
     settings = get_settings()
     if settings.run_dispatch != "queue":
@@ -79,12 +125,19 @@ async def main() -> None:
         router=LLMRouter(settings),
     )
     try:
+        await recover_stale_runs(settings, db)
+        last_sweep = time.monotonic()
         while True:
+            if time.monotonic() - last_sweep > settings.stale_run_sweep_seconds:
+                await recover_stale_runs(settings, db)
+                last_sweep = time.monotonic()
             processed = await consume_once(settings, db, orchestrator)
             if settings.run_dispatch != "queue":
                 await asyncio.sleep(15)
             elif processed == 0:
-                await asyncio.sleep(0.5)
+                # Instant wake-up instead of blind polling, still bounded by a
+                # timeout so the sweep above always runs.
+                await wait_for_work(settings, db)
     finally:
         await db.dispose()
 

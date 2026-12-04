@@ -18,6 +18,10 @@ from ..deps import get_db, get_principal
 router = APIRouter(prefix="/runs", tags=["runs"])
 
 FINAL_STATES = {"completed", "escalated", "failed", "blocked"}
+# A paused run will not produce another event until a human acts; holding the
+# connection open only burns sockets, so the stream closes and the client can
+# reconnect with Last-Event-ID when the run resumes.
+PAUSED_STATES = {"awaiting_approval", "awaiting_user", "awaiting_human"}
 
 
 async def _run_or_404(session: AsyncSession, principal: Principal, run_id: str) -> WorkflowRun:
@@ -154,7 +158,11 @@ async def stream_events(
                     return
             async with request.app.state.db.session() as check:
                 current = await check.get(WorkflowRun, run.id)
-            if current is not None and current.status in FINAL_STATES and not emitted:
+            if (
+                current is not None
+                and current.status in FINAL_STATES | PAUSED_STATES
+                and (not emitted or current.status in PAUSED_STATES)
+            ):
                 return
             idle_cycles += 1
             if idle_cycles > 150:  # ~5 minutes of keepalives

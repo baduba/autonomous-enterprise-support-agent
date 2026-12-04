@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 from aesa_core.models import Approval
+from aesa_core.telemetry import PENDING_APPROVALS
 from aesa_core.schemas import ApprovalDecisionIn, ApprovalOut
 from aesa_core.security import Principal
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..deps import get_db, require_permission
@@ -71,6 +74,35 @@ async def decide(
                 }
             },
         )
+    if approval.expires_at <= datetime.now(UTC):
+        # Mark it expired (guarded, so only one caller wins) and settle the run as a
+        # denial. Leaving it "awaiting_approval" would strand the workflow forever.
+        expired = await session.execute(
+            update(Approval)
+            .where(Approval.id == approval_id, Approval.status == "pending")
+            .values(status="expired", decided_at=datetime.now(UTC))
+        )
+        await session.commit()
+        if expired.rowcount == 1:
+            PENDING_APPROVALS.dec()
+            spawn(
+                request.app,
+                request.app.state.orchestrator.resume_run(
+                    run_id=approval.run_id,
+                    approved=False,
+                    note="approval expired before the decision",
+                    decided_by=principal,
+                ),
+            )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "error": {
+                    "code": "approval_expired",
+                    "message": "approval expired before the decision",
+                }
+            },
+        )
     if approval.requested_by == principal.user_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -82,7 +114,31 @@ async def decide(
             },
         )
     orchestrator = request.app.state.orchestrator
-    await session.commit()  # release the read transaction before the resume writes
+    # Guarded state transition: only the request that flips "pending" to a final
+    # state wins, so two concurrent decisions can never both resume the run.
+    outcome = "approved" if body.decision == "approved" else "rejected"
+    transition = await session.execute(
+        update(Approval)
+        .where(Approval.id == approval_id, Approval.status == "pending")
+        .values(
+            status=outcome,
+            decided_by=principal.user_id,
+            decided_at=datetime.now(UTC),
+            decision_note=body.note,
+        )
+    )
+    if transition.rowcount != 1:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "error": {
+                    "code": "approval_not_pending",
+                    "message": "approval was already decided",
+                }
+            },
+        )
+    await session.commit()  # release the write transaction before the resume runs
     spawn(
         request.app,
         orchestrator.resume_run(

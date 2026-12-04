@@ -1526,29 +1526,42 @@ class AgentOrchestrator:
                     raise WorkflowAbort(f"run {run_id} is not awaiting approval")
                 user = await session.get(User, run.user_id)
                 tenant = await session.get(Tenant, run.tenant_id)
+                # The route persists the decision atomically before waking us, so we
+                # accept any decided approval for this run (latest wins).
                 approval = (
                     await session.execute(
-                        select(Approval).where(
-                            Approval.run_id == run.id, Approval.status == "pending"
+                        select(Approval)
+                        .where(
+                            Approval.run_id == run.id,
+                            Approval.status.in_(
+                                ["pending", "approved", "rejected", "expired"]
+                            ),
                         )
+                        .order_by(Approval.created_at.desc())
+                        .limit(1)
                     )
                 ).scalar_one_or_none()
                 if approval is None:
-                    raise WorkflowAbort("no pending approval for this run")
+                    raise WorkflowAbort("no approval for this run")
                 if ensure_utc(approval.expires_at) <= datetime.now(UTC):
-                    approval.status = "expired"
+                    if approval.status != "expired":
+                        approval.status = "expired"
+                        PENDING_APPROVALS.dec()
                     run.status = RunStatus.escalated.value
                     await session.commit()
-                    PENDING_APPROVALS.dec()
                     raise WorkflowAbort("approval expired")
                 if approval.requested_by == decided_by.user_id:
                     raise WorkflowAbort("requester cannot approve their own action")
 
-                approval.status = "approved" if approved else "rejected"
-                approval.decided_by = decided_by.user_id
-                approval.decided_at = datetime.now(UTC)
-                approval.decision_note = note
-                PENDING_APPROVALS.dec()
+                expected_status = "approved" if approved else "rejected"
+                if approval.status not in {expected_status, "pending"}:
+                    raise WorkflowAbort(f"approval already {approval.status}")
+                if approval.status == "pending":
+                    approval.status = expected_status
+                    approval.decided_by = decided_by.user_id
+                    approval.decided_at = datetime.now(UTC)
+                    approval.decision_note = note
+                    PENDING_APPROVALS.dec()
                 state: AgentState = {
                     **dict(run.state or {}),
                     "approval_status": approval.status,

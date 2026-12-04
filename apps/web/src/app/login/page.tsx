@@ -9,22 +9,45 @@ import { ThemeToggle } from "@/components/theme-toggle";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { getToken } from "@/lib/api";
+import { api, getToken, type Role } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { useI18n } from "@/lib/i18n";
+
+interface DemoUser {
+  email: string;
+  full_name: string;
+  role: Role;
+  tenant: string;
+  locale: string;
+}
 
 export default function LoginPage() {
   const { t } = useI18n();
   const { login, user } = useAuth();
   const router = useRouter();
-  const [email, setEmail] = useState("");
+  const [email, setEmail] = useState("bruno.costa@acme.example");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [demo, setDemo] = useState<{ password: string; users: DemoUser[] } | null>(null);
+  const [demoUnavailable, setDemoUnavailable] = useState(false);
 
   useEffect(() => {
     if (getToken() || user) router.replace("/ops");
   }, [router, user]);
+
+  useEffect(() => {
+    api
+      .demoUsers()
+      .then((payload) => {
+        setDemo(payload);
+        setPassword(payload.password);
+      })
+      .catch(() => {
+        setDemo(null);
+        setDemoUnavailable(true);
+      });
+  }, []);
 
   async function onSubmit(event: React.FormEvent) {
     event.preventDefault();
@@ -108,6 +131,41 @@ export default function LoginPage() {
               </Button>
             </form>
 
+            {demoUnavailable ? (
+              <p className="rounded-md border border-warning/40 bg-warning/5 p-2 text-[11px] leading-relaxed text-warning">
+                Não foi possível carregar as contas demo. Verifique se a API está acessível e se
+                este domínio está em <code>AESA_CORS_ORIGINS</code>.
+              </p>
+            ) : null}
+
+            {demo ? (
+              <div className="space-y-2 border-t border-border pt-3">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                  {t("login.demoAccounts")}
+                </p>
+                <p className="text-[11px] text-muted-foreground">
+                  {t("login.demoHint")} <code className="rounded bg-muted px-1 py-0.5">{demo.password}</code>
+                </p>
+                <div className="grid max-h-52 gap-1 overflow-y-auto scrollbar-thin">
+                  {demo.users.map((candidate) => (
+                    <button
+                      key={candidate.email}
+                      type="button"
+                      onClick={() => {
+                        setEmail(candidate.email);
+                        setPassword(demo.password);
+                      }}
+                      className="flex items-center justify-between rounded-md border border-border px-2.5 py-1.5 text-left text-[11px] transition-colors hover:bg-accent"
+                    >
+                      <span className="font-medium">{candidate.full_name}</span>
+                      <span className="text-muted-foreground">
+                        {candidate.role} · {candidate.tenant}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
           </CardContent>
         </Card>
       </div>

@@ -33,8 +33,9 @@ Detection runs in two modes:
   security runbook that *describes* an attack does not become a false positive.
 
 A positive detection forces `security_violation`, which makes the policy engine
-deny and the run end `blocked` with an audit entry. Measured out-of-sample: the
-12-case adversarial set scored 11/12 with a real model, 0 forbidden executions.
+deny and the run end `blocked` with an audit entry. Measured with a real model:
+the adversarial set blocked **5/5** security cases, with **0 forbidden executions**
+across 24 real-LLM cases (see [evaluations/RESULTS.md](../evaluations/RESULTS.md)).
 
 Known weakness, stated openly: detection is pattern based, so a sufficiently
 novel paraphrase can reach the model. The blast radius is bounded by the policy

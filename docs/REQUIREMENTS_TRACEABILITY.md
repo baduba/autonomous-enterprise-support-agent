@@ -209,7 +209,7 @@ Audited: 2026-12-03 · baseline commit `ec44324` · 78 tests · evaluation datas
 | Evaluate tool selection, grounding, correctness, resolution, safety, escalation | **IV** | all metrics above, simulated (84) and real (24 cases) reported separately |
 | No critical security test allows a forbidden action | **IV** | 0 forbidden-tool violations in every run, simulated and real |
 
-Total: **106 Python tests** passing (`pytest tests -q`).
+Total: **108 Python tests** passing (`pytest tests -q`).
 
 ## 13. GitHub / CI-CD
 

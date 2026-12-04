@@ -71,7 +71,7 @@ SLO dashboards, and a multi-stage load test on a dedicated generator.
 | Pergunta | Resposta |
 |---|---|
 | "O modelo decide a segurança?" | Não. O `PolicyEngine` avalia regras ordenadas fora do modelo; o modelo apenas propõe. Ferramenta desconhecida é negada (R-002). |
-| "Como você impede prompt injection?" | Três camadas: detecção na entrada (força `security_violation`), varredura em modo *data* das saídas de ferramenta e regras de política que negam mutação. Medido: 11/12 no conjunto adversário com LLM real, zero execuções proibidas. |
+| "Como você impede prompt injection?" | Três camadas: detecção na entrada (força `security_violation`), varredura em modo *data* das saídas de ferramenta e regras de política que negam mutação. Medido com LLM real: 24 casos, 23 aprovados, 5/5 casos de segurança bloqueados, zero execuções proibidas. |
 | "Como sabe que a ação funcionou?" | `verify_outcome` relê o sistema alvo e compara esperado × real. Falhou, escala — nunca declara sucesso. |
 | "Quais números são reais?" | Latências, tokens e estados de execução medidos. Simulado e real ficam em arquivos separados (`report-simulated.json`, `report-real-*.json`) e nunca são misturados. O custo aparece zerado porque o console não cobra por token — a tarifa é configurável. |
 | "Testou 4.000 usuários?" | Não. Medi 10 sessões concorrentes (2,4 workflows/s, p95 33 ms, 0 erro) e documentei o caminho para escala em `docs/scalability.md`. |

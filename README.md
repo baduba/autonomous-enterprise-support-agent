@@ -72,9 +72,9 @@ These are measured in this repository, reproducible with `make test` and `make e
 
 | Check | Result | How to reproduce |
 |---|---|---|
-| Python test suite | **106 passing** (unit, integration, contract, e2e, security, recovery) | `pytest tests -q` |
+| Python test suite | **108 passing** (unit, integration, contract, e2e, security, recovery) | `pytest tests -q` |
 | Agent evaluation, simulated provider | **84/84 cases**, 0 forbidden-tool violations | `make eval` |
-| Agent evaluation, real LLM (out-of-sample) | **24 cases measured**, results in [evaluations/RESULTS.md](evaluations/RESULTS.md) | `python -m evaluations.runner --mode real` |
+| Agent evaluation, real LLM | **24 cases: 23 passed, 0 forbidden executions, 1 tool-selection miss** — [evaluations/RESULTS.md](evaluations/RESULTS.md) | `python -m evaluations.runner --mode real` |
 | Scenario A–F end to end | passing in tests, in the Docker stack and on the `/demo` page | `pytest tests/e2e` / `make up` |
 | Audit chain integrity | verified; tampering, deletion and reorder detected | `GET /api/v1/audit/verify` |
 | Load capacity (measured) | **10 concurrent sessions, ~2.4 workflows/s, p95 33 ms, 0 errors** | [benchmarks/RESULTS.md](benchmarks/RESULTS.md) |

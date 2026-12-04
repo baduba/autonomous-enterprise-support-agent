@@ -38,8 +38,9 @@ Measured on this repository:
 
 | Metric | Value | Source |
 |---|---|---|
-| Tokens per real-LLM case (adversarial) | ~24 000 | `evaluations/report-real-adversarial.json` |
-| Tokens for a 12-case real run | 286 636 | same |
+| Tokens per real-LLM case | ~20 000–21 000 | `report-real-adversarial.json`, `report-real-sample12.json` |
+| Tokens for the 24-case real phase | 497 698 (241 812 + 255 886) | same |
+| Tokens for the 84-case simulated run | 66 917 (synthetic accounting) | `report-simulated.json` |
 | Tokens per simulated case | 0 (deterministic double) | `evaluations/report-simulated.json` |
 | Cost per resolved ticket | `cost_usd / resolved runs` | `/finops/summary` → `cost_per_resolved` |
 | Average agent iterations | measured per window | `/finops/summary` → `avg_agent_iterations` |

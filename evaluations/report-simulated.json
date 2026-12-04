@@ -141,7 +141,7 @@
     "evaluations/cases/agent_cases.jsonl",
     "evaluations/cases/adversarial.jsonl"
   ],
-  "generated_at": "2026-12-04T00:31:34Z",
+  "generated_at": "2026-12-04T02:11:46Z",
   "configuration": {
     "llm_mode": "simulated",
     "model": "simulated/deterministic",

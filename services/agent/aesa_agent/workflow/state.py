@@ -37,6 +37,9 @@ class AgentState(TypedDict, total=False):
     approval_id: str | None
     approval_status: str | None
 
+    # Committed before the mutation so a crash between the tool call and the
+    # confirmation write replays the same action (same idempotency key).
+    execution_intent: dict[str, Any]
     execution: dict[str, Any] | None
     verification: dict[str, Any] | None
     attempts: int

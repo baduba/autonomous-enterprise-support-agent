@@ -410,6 +410,11 @@ class AgentOrchestrator:
             step = await session.get(RunStep, step_id)
             if step is None:  # pragma: no cover - defensive
                 raise
+            # A node may persist state *before* the risky call (the execution
+            # intent, for instance). Rebasing on the persisted checkpoint keeps that
+            # write instead of overwriting it with the pre-node snapshot.
+            if run.state:
+                state = {**state, **run.state}
         latency_ms = int((time.perf_counter() - started) * 1000)
         if seq == 1:
             run_started = self._started.get(run.id) or started
@@ -776,6 +781,24 @@ class AgentOrchestrator:
 
         async def select_action(state: AgentState):
             async def impl(current: AgentState):
+                persisted = current.get("execution_intent")
+                if persisted and persisted.get("tool"):
+                    # Recovery path: the action was already committed before the
+                    # mutation. Replay it verbatim instead of asking the model
+                    # again -- a different `reason` or target would produce a
+                    # different idempotency key and a second mutation.
+                    return (
+                        {
+                            "action_tool": persisted["tool"],
+                            "action_args": dict(persisted.get("args") or {}),
+                            "notes": [
+                                *current.get("notes", []),
+                                "action replayed from persisted intent (recovery)",
+                            ],
+                        },
+                        f"replayed persisted action {persisted['tool']}",
+                        {"replayed": True, "tool": persisted["tool"]},
+                    )
                 role_tools = tools_for_role(user.role)
                 schemas = (
                     schemas_for_intent(current.get("intent"), role_tools)
@@ -1026,12 +1049,47 @@ class AgentOrchestrator:
                         "approval not required",
                         {"required": False},
                     )
+                tool_name_for_approval = str(current.get("action_tool"))
+                sanitized_args = sanitize_args(current.get("action_args", {}))
+                # Recovery must not ask for a second human approval for an action a
+                # human already authorised. Reuse the decided approval only when the
+                # tool, the arguments and the expiry all still match; otherwise it
+                # fails closed and creates a new request.
+                previous = (
+                    await session.execute(
+                        select(Approval)
+                        .where(
+                            Approval.run_id == run.id,
+                            Approval.tool == tool_name_for_approval,
+                            Approval.status == "approved",
+                        )
+                        .order_by(Approval.created_at.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if (
+                    previous is not None
+                    and ensure_utc(previous.expires_at) > datetime.now(UTC)
+                    and previous.args == sanitized_args
+                ):
+                    return (
+                        {
+                            "approval_id": previous.id,
+                            "approval_status": "approved",
+                            "notes": [
+                                *current.get("notes", []),
+                                "approval reused from a previous authorised attempt",
+                            ],
+                        },
+                        f"approval reused for {tool_name_for_approval}",
+                        {"approval_id": previous.id, "reused": True},
+                    )
                 approval = Approval(
                     tenant_id=run.tenant_id,
                     run_id=run.id,
                     session_id=run.session_id,
-                    tool=str(current.get("action_tool")),
-                    args=sanitize_args(current.get("action_args", {})),
+                    tool=tool_name_for_approval,
+                    args=sanitized_args,
                     risk=current.get("policy", {}).get("risk", "high"),
                     reason="; ".join(current.get("policy", {}).get("reasons", []))
                     or "high-risk action requires approval",
@@ -1109,6 +1167,14 @@ class AgentOrchestrator:
                         {"skipped": True},
                     )
                 args = dict(current.get("action_args", {}))
+                # Commit the decision *before* the mutation. If the process dies
+                # between the sandbox call and the confirmation write, recovery must
+                # replay exactly this tool and these args, or the idempotency key
+                # changes and the mutation happens twice.
+                intent = {"tool": tool_name, "args": args}
+                if run.state is None or run.state.get("execution_intent") != intent:
+                    run.state = {**(run.state or {}), "execution_intent": intent}
+                    await session.commit()
                 # ``action_key`` is stable per (run, tool, args) and is what the sandbox
                 # uses to guarantee the action runs once. The audit row gets its own key
                 # so a legitimate retry produces a second, traceable row instead of

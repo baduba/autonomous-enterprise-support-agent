@@ -10,9 +10,19 @@ Two modes exist on purpose, and their numbers are never mixed:
 
 ## Running
 
+Prerequisites: `k6` (v0.5x+; `apt install k6` or download the release binary) and
+a stack running with the intended dispatch mode.
+
+Each VU logs in as its own seeded user, because the API rate limit is **per
+principal**. To measure the platform rather than the guardrail, raise the limit
+for the run and say so in the results:
+
 ```bash
 # stack up (mock LLM)
 make up
+
+# optional: capacity run without the per-principal guardrail
+AESA_RATE_LIMIT_REQUESTS=1000000 docker compose up -d api
 
 # progressive stages: 10 -> 100 -> 500 -> 1000 -> 2000 -> 4000 virtual users
 k6 run -e STAGE=10   -e DURATION=2m benchmarks/k6/load_mock_llm.js
@@ -34,8 +44,13 @@ file and fill `benchmarks/RESULTS.md` with:
 - resource usage (Grafana/Prometheus snapshots);
 - observed limits and the first bottleneck.
 
-**Nothing goes in RESULTS.md that was not printed by an actual run.** Until a
-run is performed on a given machine, the file states `No run recorded yet`.
+**Nothing goes in RESULTS.md that was not printed by an actual run.** The current
+numbers, their exact commands and the machine they ran on are in
+[RESULTS.md](./RESULTS.md).
+
+Recorded on that page: the limiter state (default vs raised) matters more than the
+stage, because with the default 120 req/min per principal the guardrail, not the
+platform, is the first ceiling.
 
 ## Vocabulary
 

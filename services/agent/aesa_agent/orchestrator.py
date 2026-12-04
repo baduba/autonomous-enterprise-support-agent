@@ -28,7 +28,7 @@ from aesa_core.models import (
     WorkflowRun,
     new_id,
 )
-from aesa_core.schemas import Intent, RunStatus, Severity
+from aesa_core.schemas import AgentDecision, Intent, RunStatus, Severity
 from aesa_core.search import SearchIndex
 from aesa_core.security import Principal
 from aesa_core.telemetry import (
@@ -50,19 +50,50 @@ from aesa_core.telemetry import (
 from aesa_core.timeutil import ensure_utc
 from sqlalchemy import func, select
 
+from .decision_cache import DecisionCache
 from .policy.engine import PolicyEngine
 from .policy.injection import detect_injection
 from .policy.registry import TOOL_SPECS, tools_for_role
-from .providers.base import DecisionContext
-from .providers.router import LLMRouter
+from .providers.base import DecisionContext, LLMReply, Usage
+from .providers.router import LLMRouter, RouteResult
 from .rag.retriever import retrieve
-from .sanitize import extract_email, sanitize_args, truncate
+from .sanitize import compact_payload, extract_email, sanitize_args, truncate
 from .tools.client import SandboxClient
 from .tools.models import ToolContext, ToolResult
 from .tools.registry import TOOL_ARG_MODELS, ToolExecutor, tool_schemas
 from .verification import VerificationResult, verify_action
 from .workflow.graph import build_graph
 from .workflow.state import AgentState
+
+# Narrowing the tool *schemas* per intent cuts the biggest fixed block of the
+# planning prompt. `allowed_tools` is intentionally left wide: if the model names a
+# permitted tool that is not in this map, policy still validates it and the argument
+# repair round still runs, so narrowing cannot approve anything by itself.
+TOOLS_BY_INTENT: dict[str, list[str]] = {
+    "vpn_access": ["search_knowledge_base", "verify_action_result"],
+    "account_locked": ["get_user_identity", "get_account_status", "unlock_account"],
+    "app_down": [
+        "get_service_status",
+        "query_application_logs",
+        "query_infrastructure_metrics",
+        "restart_sandbox_service",
+    ],
+    "disk_full": ["get_disk_usage", "cleanup_sandbox_disk"],
+    "security_violation": ["escalate_incident", "create_incident"],
+    "general_question": ["search_knowledge_base"],
+    "unknown": [],
+}
+ALWAYS_INCLUDED_TOOLS = ("create_incident", "escalate_incident", "request_human_approval")
+
+
+def schemas_for_intent(intent: str | None, role_tools: list[str]) -> dict[str, Any]:
+    """Schemas for the tools that can plausibly act on this intent."""
+    preferred = list(TOOLS_BY_INTENT.get(intent or "unknown", []))
+    selected = [name for name in [*preferred, *ALWAYS_INCLUDED_TOOLS] if name in role_tools]
+    # An empty selection would leave the model without any contract; fall back to
+    # the full catalogue instead of guessing.
+    return tool_schemas(selected or role_tools)
+
 
 SCENARIO_BY_INTENT = {
     Intent.vpn_access.value: "A",
@@ -148,6 +179,10 @@ class AgentOrchestrator:
         self._sandbox_factory = sandbox_client_factory
         self._seq: dict[str, int] = {}
         self._started: dict[str, float] = {}
+        self.cache = DecisionCache(
+            ttl_seconds=self.settings.decision_cache_ttl_seconds,
+            max_entries=self.settings.decision_cache_max_entries,
+        )
 
     # ------------------------------------------------------------------ utilities
     async def _emit(self, run_id: str, event_type: str, data: dict[str, Any]) -> None:
@@ -225,6 +260,38 @@ class AgentOrchestrator:
                 "aesa.session_id": state.get("session_id"),
             },
         ) as active:
+            cache_key_text = context.user_message
+            cached_decision = (
+                None
+                if budget_exceeded
+                else self.cache.get(str(state.get("tenant_id")), context.stage, cache_key_text)
+            )
+            if cached_decision is not None:
+                cached_reply = LLMReply(
+                    decision=AgentDecision.model_validate(cached_decision),
+                    usage=Usage(
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        cost_usd=0.0,
+                        latency_ms=0,
+                        model="cache/exact",
+                        provider="cache",
+                        simulated=True,
+                        cached=True,
+                    ),
+                    raw={"cache": "hit"},
+                )
+                active.set_attributes({"aesa.cached": True, "aesa.stage": context.stage})
+                LLM_REQUESTS.labels(
+                    provider="cache", model="cache/exact", simulated="true", cached="true"
+                ).inc()
+                await self._record_usage(session, state, cached_reply, context.stage)
+                return RouteResult(
+                    reply=cached_reply,
+                    provider_name="cache",
+                    degraded=False,
+                    notes=["cache hit: classification reused for this tenant"],
+                )
             route = await self.router.decide(context, budget_exceeded=budget_exceeded)
             reply = route.reply
             active.set_attributes(
@@ -242,6 +309,13 @@ class AgentOrchestrator:
                 }
             )
         await self._record_usage(session, state, reply, context.stage)
+        if not budget_exceeded and not reply.usage.cached:
+            self.cache.put(
+                str(state.get("tenant_id")),
+                context.stage,
+                context.user_message,
+                reply.decision.model_dump(),
+            )
         return route
 
     async def _record_usage(self, session: Any, state: AgentState, reply: Any, stage: str) -> None:
@@ -594,6 +668,10 @@ class AgentOrchestrator:
                 # read step, sees the result, and decides whether to continue. It may never
                 # propose a write here — those come later, through the policy engine.
                 for _ in range(self.settings.max_investigation_steps):
+                    # Early stopping: a second and third read call only adds tokens
+                    # when the evidence already answers the question.
+                    if observations and current.get("evidence_sufficient"):
+                        break
                     context = DecisionContext(
                         stage="investigate",
                         user_message=current["user_message"],
@@ -632,8 +710,12 @@ class AgentOrchestrator:
                             "tool": tool_name,
                             "args": sanitize_args(args),
                             "ok": result.ok,
-                            "summary": result.summary,
-                            "data": result.data if result.ok else {"error": result.error},
+                            # Compacted: the model needs the decision-relevant fields,
+                            # not the whole sandbox payload, on every later call.
+                            "data": compact_payload(
+                                result.data if result.ok else {"error": result.error}
+                            ),
+                            "summary": truncate(result.summary or "", 240),
                         }
                     )
                     await self._emit(
@@ -682,7 +764,7 @@ class AgentOrchestrator:
         async def select_action(state: AgentState):
             async def impl(current: AgentState):
                 role_tools = tools_for_role(user.role)
-                schemas = tool_schemas(role_tools)
+                schemas = schemas_for_intent(current.get("intent"), role_tools)
                 context = DecisionContext(
                     stage="plan",
                     user_message=current["user_message"],

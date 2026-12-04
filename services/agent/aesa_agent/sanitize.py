@@ -56,3 +56,33 @@ def truncate(value: str, limit: int = 1500) -> str:
 def estimate_tokens(text_value: str) -> int:
     """Rough token estimate used when a provider does not report usage."""
     return max(1, len(text_value) // 4)
+
+
+def compact_payload(value: Any, *, max_items: int = 3, max_string: int = 160) -> Any:
+    """Shrink a tool payload before it is replayed into the model context.
+
+    Tool responses are the largest moving part of the `investigate` prompt and the
+    model only needs the fields that support a decision: identifiers, counts,
+    statuses and short messages. Arrays keep a few exemplars, strings are
+    truncated, ``None`` entries are dropped.
+    """
+    if isinstance(value, dict):
+        compacted = {
+            key: compact_payload(item, max_items=max_items, max_string=max_string)
+            for key, item in value.items()
+            if item is not None
+        }
+        return compacted
+    if isinstance(value, list):
+        trimmed = [
+            compact_payload(item, max_items=max_items, max_string=max_string)
+            for item in value[:max_items]
+        ]
+        if len(value) > max_items:
+            # Keep the element type stable: consumers expect mapping items, and a
+            # bare string marker broke observations that iterate as dicts.
+            trimmed.append({"_truncated_items": len(value) - max_items})
+        return trimmed
+    if isinstance(value, str):
+        return truncate(value, max_string)
+    return value

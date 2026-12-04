@@ -23,27 +23,45 @@ Ferramenta de medição: o bloco `stages` do relatório do harness
 
 Derivados: **4,1 chamadas por caso**; `investigate` + `plan` = 89,7% dos tokens.
 
-### 1.2 Provider real (`cli/agy`, 2 casos, 6 chamadas — calibração de 04/12)
+### 1.2 Provider real (`cli/agy`) — o que foi medido e o que **não** é
 
-| Etapa | Chamadas | Tokens de entrada | Chars de prompt | Entrada/chamada | Saída/chamada |
-|---|---|---|---|---|---|
-| `classify` | 2 | 4 696 | 11 094 | 2 348 | 2 136 |
-| `investigate` | 2 | 4 118 | 11 931 | 2 059 | 2 587 |
-| `plan` | 2 | 5 394 | 14 335 | 2 697 | 2 153 |
-| **total** | **6** | **14 208** | **37 360** | **2 368** | **2 292** |
+Duas amostras independentes, com `benchmarks/measure_cli_overhead.py` (prompts de
+tamanhos crescentes, uma chamada por tamanho):
 
-Duas conclusões que mudam o plano de otimização:
+| Prompt (chars) | input_tokens | tokens/char | latência |
+|---|---|---|---|
+| 1 998 | 14 284 | 7,15 | 14,2 s |
+| 6 498 | 3 203 | 0,49 | 13,8 s |
+| 21 498 | 6 516 | 0,30 | 23,5 s |
+| 2 498 | 2 192 | 0,88 | 14,3 s |
+| 3 498 | 2 446 | 0,70 | 13,5 s |
+| 5 498 | **15 177** | 2,76 | 15,5 s |
+| 9 498 | 2 751 | 0,29 | 12,4 s |
+| 17 498 | 4 884 | 0,28 | 17,3 s |
 
-1. **A saída custa tanto quanto a entrada.** ~2,3 mil tokens de saída por chamada é
-   "raciocínio" do console (`thinking_tokens` é somado ao completion). Cortar só o
-   prompt resolve metade do problema.
-2. **A razão tokens/char é ~0,38** (2 368 tokens para 5 400–7 200 chars), ou seja,
-   o prompt que controlamos é ~40% do que é faturado; o resto é overhead do console.
-   Isso **não** existe no caminho LiteLLM — é uma característica do modo CLI.
+**Conclusão medida: o custo de entrada do console não é função determinística do
+tamanho do nosso prompt.** O ajuste linear dá inclinação ≈ 0 (e negativa em uma das
+amostras), porque o console injeta contexto próprio por chamada e a variância é de
+até ~6× para o mesmo tamanho.
 
-Extrapolando a linha de base real: **~14 mil tokens por caso** com 3 chamadas
-(A-01/A-02 são casos simples). O conjunto adversário mediu **~20 mil por caso**
-porque faz mais chamadas de `plan`/reparo.
+Consequências para este documento:
+
+- a afirmação anterior de "~60% de overhead" e a razão "0,38 tokens/char" **não
+  tinham evidência e foram removidas**;
+- os números da seção 1.1 são **caracteres de prompt**, medidos exatamente; a
+  conversão para tokens só é usada para **comparação relativa** antes/depois;
+- medição absoluta de tokens exige o gateway (LiteLLM), com um provedor que reporta
+  `usage` de forma estável, ou o mock determinístico descrito na seção 4;
+- o modo CLI continua válido para **qualidade** (o modelo real decide de verdade) e
+  inválido para **economia** (o custo não é atribuível ao nosso prompt).
+
+### 1.3 O que a linha de base real permite afirmar
+
+- 24 casos reais consumiram ~497 700 tokens faturados pelo console — número
+  **medido**, porém com custo interno não atribuível.
+- A **saída** é grande: em média >2 mil tokens por chamada (inclui `thinking`), o que
+  é uma alavanca real de custo em qualquer provider.
+- Chamadas por caso: 3 (conhecimento) a 6 (com reparo de argumentos).
 
 ## 2. Composição do prompt (medida, não estimada)
 
@@ -60,26 +78,49 @@ não tem como usar nenhuma ferramenta. Era custo puro.
 
 ## 3. O que já foi feito (medido)
 
+### Rodada 1 — remover o que não era usado
+
 | Mudança | Efeito |
 |---|---|
 | `classify` não recebe `allowed_tools` nem `tool_schemas` | classificador só decide intenção/severidade |
 | Schemas compactados (remove `title`, `default`, `anyOf` nula) | −20% no tamanho do catálogo por papel |
-| Instrução por etapa no prompt de sistema (saída limitada) | reduz preenchimento desnecessário de campos |
-| Payload omite chaves vazias | some com `"evidence": []`, `"history": []` etc. |
+| Instrução por etapa no prompt de sistema | reduz preenchimento desnecessário de campos |
+| Payload omite chaves vazias | elimina `"evidence": []`, `"history": []` etc. |
 | Menos evidência/observações/histórico por chamada (5/4/4) | corte de cauda longa |
 
-Resultado medido no mesmo dataset simulado (mesma qualidade: 84/84, todas as
-métricas idênticas):
+### Rodada 2 — cortar chamadas e payload
 
-| Etapa | Antes (chars/chamada) | Depois | Δ |
+| Mudança | Efeito |
+|---|---|
+| Compactação de observações (`compact_payload`: listas ≤ 3 itens, strings ≤ 160 chars) | menor payload em toda chamada de `investigate` seguinte |
+| Schemas por intenção (`schemas_for_intent`) — `allowed_tools` continua amplo | catálogo do `plan` cai de 15 para 3–6 ferramentas |
+| Parada antecipada: sem nova chamada de investigação quando a evidência já basta | −91 chamadas de `investigate` no dataset |
+
+### Resultado acumulado (simulado, 84 casos, mesma qualidade)
+
+| Etapa | Chamadas (base → agora) | Chars/chamada (base → agora) | Δ chars |
 |---|---|---|---|
-| `classify` | 6 538 | 1 638 | **−74,9%** |
-| `investigate` | 6 850 | 6 674 | −2,6% |
-| `plan` | 9 516 | 8 666 | −8,9% |
-| **total** | 2 556 845 | 2 042 070 | **−20,1%** |
+| `classify` | 84 → 84 | 6 538 → 1 638 | **−74,9%** |
+| `investigate` | 175 → 84 | 6 850 → 6 185 | **−56,7%** |
+| `plan` | 85 → 85 | 9 516 → 6 053 | **−36,4%** |
+| **total** | **344 → 253** | 2 556 845 → 1 171 638 | **−54,2%** |
 
-Ou seja: **−20% de entrada e −0% de qualidade, de graça**, só removendo o que não
-era usado. Os 50% restantes dependem de saída, número de chamadas e cache.
+Qualidade preservada **no provider simulado**: 84/84 casos, intenção 1,00, ferramenta
+1,00, argumentos 1,00, zero execução proibida. Isso prova que as otimizações não
+quebraram o workflow; **não** prova que um LLM real mantém a qualidade — para isso
+serve a validação real descrita na seção 5.
+
+### Cache exato de classificação
+
+Implementado com três travas de segurança: só a etapa `classify` (nunca `plan`,
+`investigate` ou `compose`), chave com `tenant_id` (sem reuso entre tenants) e TTL de
+10 minutos com limite de 512 entradas. Injeção detectada continua vencendo o cache.
+
+O ganho só aparece com tráfego repetido, então **não** infla o resultado do dataset
+(todas as mensagens são distintas). Há teste de integração provando que a segunda
+mensagem idêntica do mesmo tenant é servida do cache com `prompt_tokens = 0`.
+Cache **semântico** fica fora de propósito: exigiria limiar de similaridade e revisão
+de segurança, e o risco de reaproveitar evidência desatualizada é maior que o ganho.
 
 ## 4. O que falta, com estimativa e risco
 
@@ -93,10 +134,12 @@ era usado. Os 50% restantes dependem de saída, número de chamadas e cache.
 | 6 | Compactação de resposta de ferramenta (resumo + campos usados) | 5–10% da entrada de `investigate` | perder detalhe útil | evidência de verificação intacta |
 | 7 | Orçamento de tokens por workflow (corte duro) | teto, não média | run truncado | teste de resiliência dedicado |
 
-**Onde estão os 70%:** ~20% já obtidos na entrada; os outros ~50% vêm de
-1 + 3 + 5 (thinking, cache de prefixo, parada antecipada). Sem controlar a saída,
-70% é inalcançável — por isso o gateway (item 1) é o próximo passo obrigatório, e
-ele depende de autorização para usar um provedor pago.
+**Onde estão os 70%:** 20% medidos na entrada e mais ~34% obtidos na segunda rodada
+(seção 3), total **−54% de caracteres de prompt** com qualidade preservada no
+simulado. O restante depende da saída (`thinking`) e de cache de prefixo, que só são
+mensuráveis no gateway. Sem um provider com `usage` estável, "70% de tokens" não é
+uma meta verificável — e é por isso que o mock compatível com OpenAI (seção 4)
+precede qualquer conclusão.
 
 ## 5. Protocolo de comparação (antes/depois)
 

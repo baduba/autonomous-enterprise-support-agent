@@ -81,6 +81,9 @@ class Settings(BaseSettings):
     rate_limit_window_seconds: int = 60
     max_agent_iterations: int = 8
     max_investigation_steps: int = 3
+    # Exact (not semantic) classification cache: short TTL, tenant-scoped key.
+    decision_cache_ttl_seconds: float = 600.0
+    decision_cache_max_entries: int = 512
     workflow_timeout_seconds: float = 90.0
     approval_ttl_seconds: int = 900
 

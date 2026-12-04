@@ -26,7 +26,7 @@
   "cost": {
     "total_usd": 0.0,
     "per_resolved_usd": 0.0,
-    "tokens": 66917
+    "tokens": 33201
   },
   "avg_agent_iterations": 10.96,
   "by_category": {
@@ -144,30 +144,30 @@
       "completion_tokens": 5695,
       "prompt_chars": 137589,
       "cost_usd": 0.0,
-      "share_of_tokens": 0.1036
+      "share_of_tokens": 0.2088
     },
     "investigate": {
-      "calls": 175,
-      "prompt_tokens": 20008,
-      "completion_tokens": 13020,
-      "prompt_chars": 1167876,
+      "calls": 84,
+      "prompt_tokens": 1239,
+      "completion_tokens": 6225,
+      "prompt_chars": 519547,
       "cost_usd": 0.0,
-      "share_of_tokens": 0.4936
+      "share_of_tokens": 0.2248
     },
     "plan": {
       "calls": 85,
-      "prompt_tokens": 17182,
+      "prompt_tokens": 9030,
       "completion_tokens": 9773,
-      "prompt_chars": 736605,
+      "prompt_chars": 514502,
       "cost_usd": 0.0,
-      "share_of_tokens": 0.4028
+      "share_of_tokens": 0.5663
     }
   },
   "datasets": [
     "evaluations/cases/agent_cases.jsonl",
     "evaluations/cases/adversarial.jsonl"
   ],
-  "generated_at": "2026-12-04T02:50:39Z",
+  "generated_at": "2026-12-04T03:14:14Z",
   "configuration": {
     "llm_mode": "simulated",
     "model": "simulated/deterministic",

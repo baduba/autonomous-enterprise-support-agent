@@ -208,6 +208,7 @@ class AgentOrchestrator:
         self.leases = LeaseManager(ttl_seconds=settings.lease_ttl_seconds)
         self.queue_guard = QueueGuard(limit=settings.max_queue_depth)
         self.redis: Any = None
+        self.governance: Any = None
         self._leases: dict[str, Any] = {}
         self.cache = DecisionCache(
             ttl_seconds=self.settings.decision_cache_ttl_seconds,
@@ -337,6 +338,8 @@ class AgentOrchestrator:
             gate_token = None
             gate_key = ""
 
+            if await self._check_governance(tenant_id, user_id):
+                budget_exceeded = True
             if not budget_exceeded:
                 await self._enforce_workflow_limits(state)
                 if self.settings.budget_reservation_enabled:
@@ -359,7 +362,7 @@ class AgentOrchestrator:
                         tenant_id=tenant_id,
                         user_id=user_id,
                         amount_usd=amount,
-                        limits=self._budget_limits(),
+                        limits=await self._effective_limits(tenant_id, user_id),
                         ttl_seconds=self.settings.budget_reservation_ttl_seconds,
                     )
                     if reservation is None:
@@ -1853,13 +1856,35 @@ class AgentOrchestrator:
             )
             raise LimitExceeded("lease", "lease lost to another worker")
 
-    def _budget_limits(self) -> BudgetLimits:
+    async def _effective_limits(self, tenant_id: str, user_id: str) -> BudgetLimits:
+        """Limites efetivos do usuário: override administrativo vence o default."""
+        override: dict[str, Any] = {}
+        if self.governance is not None:
+            override = await self.governance.get(tenant_id, user_id)
         return BudgetLimits(
-            user_day_usd=self.settings.budget_user_usd_day,
-            user_month_usd=self.settings.budget_user_usd_month,
+            user_day_usd=override.get("user_day_usd") or self.settings.budget_user_usd_day,
+            user_month_usd=override.get("user_month_usd") or self.settings.budget_user_usd_month,
             tenant_day_usd=self.settings.budget_tenant_usd_day,
             tenant_month_usd=self.settings.budget_tenant_usd_month,
         )
+
+    async def _check_governance(self, tenant_id: str, user_id: str) -> bool:
+        """Bloqueio de usuário e kill switch do tenant.
+
+        Devolve True quando a inferência real deve ser suspensa (degradando para o
+        provider simulado e dizendo isso explicitamente), e levanta quando o
+        usuário está bloqueado — bloqueio não é degradação, é negação.
+        """
+        if self.governance is None:
+            return False
+        override = await self.governance.get(tenant_id, user_id)
+        if override.get("blocked"):
+            LIMIT_BLOCKS.labels(scope="user_blocked").inc()
+            raise LimitExceeded("user_blocked", "user blocked by an administrator")
+        if not await self.governance.inference_enabled(tenant_id):
+            LIMIT_BLOCKS.labels(scope="inference_disabled").inc()
+            return True
+        return False
 
     async def _enforce_workflow_limits(self, state: AgentState) -> None:
         """Tetos por workflow: tokens, chamadas ao LLM e duração.

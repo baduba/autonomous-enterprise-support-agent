@@ -14,6 +14,7 @@ from aesa_core.config import Settings, get_settings
 from aesa_core.db import Database
 from aesa_core.events import InMemoryEventBus, build_event_bus
 from aesa_core.faults import FaultInjector
+from aesa_core.governance import GovernanceStore
 from aesa_core.search import build_search_index
 from aesa_core.telemetry import (
     DB_POOL_IN_USE,
@@ -42,6 +43,7 @@ from .routes import (
     auth,
     catalog,
     failures,
+    governance,
     incidents,
     runs,
     sessions,
@@ -131,6 +133,8 @@ async def lifespan(app: FastAPI):
         search_index=app.state.search_index,
         router=LLMRouter(settings),
     )
+    app.state.governance = GovernanceStore(app.state.redis)
+    app.state.orchestrator.governance = app.state.governance
     app.state.faults = FaultInjector(app.state.redis)
     app.state.orchestrator.faults = app.state.faults
     app.state.orchestrator.router.faults = app.state.faults
@@ -203,6 +207,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         catalog,
         admin,
         failures,
+        governance,
     ):
         app.include_router(module.router, prefix=api_prefix)
 

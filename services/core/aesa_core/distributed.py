@@ -741,6 +741,74 @@ class DeadLetterQueue:
         return len(self._memory) < before
 
 
+# ------------------------------------------------------------------ TPM window
+class TokenWindow:
+    """Janela de tokens por minuto, com reserva antes da chamada e acerto depois.
+
+    Por que reservar (e não só somar no fim): entre reservar e receber a resposta
+    existe uma janela em que N chamadas concorrentes já foram despachadas. Se o
+    limite for checado apenas com o consumo passado, todas passam e o provedor
+    devolve 429 — o estouro vira erro de cliente em vez de bloqueio controlado.
+
+    A reserva é o custo estimado (prompt + teto de saída). Quando a resposta chega,
+    `reconcile` ajusta a diferença: gastou menos, devolve; gastou mais, cobra.
+    """
+
+    def __init__(self, store: Any | None = None) -> None:
+        self._store = store
+        self._memory: dict[str, float] = defaultdict(float)
+        self._lock = asyncio.Lock()
+
+    @staticmethod
+    def key(tenant_id: str, provider: str, model: str, window: str) -> str:
+        return f"aesa:tpm:{tenant_id}:{provider}:{model}:{window}"
+
+    async def reserve(self, key: str, *, tokens: int, limit: int, window_seconds: int = 60) -> bool:
+        """Reserva `tokens`. False quando o teto já estaria estourado."""
+        if limit <= 0:
+            return True
+        if self._store is None:
+            async with self._lock:
+                if self._memory[key] + tokens > limit:
+                    return False
+                self._memory[key] += tokens
+                return True
+        script = """
+        local current = tonumber(redis.call('GET', KEYS[1]) or '0')
+        local amount = tonumber(ARGV[1])
+        local limit = tonumber(ARGV[2])
+        if current + amount > limit then return 0 end
+        redis.call('INCRBY', KEYS[1], amount)
+        redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
+        return 1
+        """
+        result = await self._store.eval(script, 1, key, tokens, limit, window_seconds * 2)
+        return bool(int(result))
+
+    async def reconcile(self, key: str, *, delta: int, window_seconds: int = 60) -> None:
+        """Ajusta a reserva pelo consumo real (pode ser negativo)."""
+        if delta == 0:
+            return
+        if self._store is None:
+            async with self._lock:
+                self._memory[key] = max(0.0, self._memory[key] + delta)
+            return
+        script = """
+        local current = tonumber(redis.call('GET', KEYS[1]) or '0')
+        local next = current + tonumber(ARGV[1])
+        if next < 0 then next = 0 end
+        redis.call('SET', KEYS[1], next, 'EX', tonumber(ARGV[2]))
+        return next
+        """
+        await self._store.eval(script, 1, key, delta, window_seconds * 2)
+
+    async def used(self, key: str) -> float:
+        if self._store is None:
+            async with self._lock:
+                return self._memory.get(key, 0.0)
+        return float(await self._store.get(key) or 0)
+
+
 # ------------------------------------------------------------------ backpressure
 class QueueGuard:
     """Contador atômico de admissão: checar e ocupar a vaga na mesma operação."""

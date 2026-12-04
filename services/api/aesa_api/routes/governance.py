@@ -30,6 +30,12 @@ class BudgetOverride(BaseModel):
     user_day_usd: float | None = Field(default=None, ge=0, le=1000)
     user_month_usd: float | None = Field(default=None, ge=0, le=10_000)
     allowed_models: list[str] | None = None
+    allowed_providers: list[str] | None = None
+    rpm: int | None = Field(default=None, ge=0, le=10_000)
+    tpm: int | None = Field(default=None, ge=0, le=10_000_000)
+    max_tokens: int | None = Field(default=None, ge=0, le=10_000_000)
+    max_calls: int | None = Field(default=None, ge=0, le=1000)
+    max_concurrency: int | None = Field(default=None, ge=0, le=100)
     blocked: bool | None = None
     reason: str = Field(default="", max_length=200)
 
@@ -80,6 +86,12 @@ async def snapshot(
                 "allowed_models": override.get("allowed_models") or settings.allowed_models,
                 "day_limit_usd": day_limit,
                 "month_limit_usd": month_limit,
+                "rpm": override.get("rpm", settings.llm_rpm_model or None),
+                "tpm": override.get("tpm", settings.llm_tpm_model or None),
+                "max_tokens": override.get("max_tokens", settings.workflow_max_tokens),
+                "max_calls": override.get("max_calls", settings.workflow_max_llm_calls),
+                "max_concurrency": override.get("max_concurrency", settings.llm_max_concurrency),
+                "allowed_providers": override.get("allowed_providers") or [settings.llm_mode],
                 "spent_usd": round(usage.spent_usd, 6),
                 "reserved_usd": round(usage.reserved_usd, 6),
                 "unknown_usd": round(usage.unknown_usd, 6),
@@ -90,6 +102,7 @@ async def snapshot(
             }
         )
     return {
+        "disabled_models": sorted(await store.disabled_models(principal.tenant_id)),
         "tenant_day_limit_usd": settings.budget_tenant_usd_day,
         "tenant_month_limit_usd": settings.budget_tenant_usd_month,
         "alert_thresholds": list(settings.budget_alert_thresholds),
@@ -168,3 +181,35 @@ async def state(
         "inference_enabled": await store.inference_enabled(principal.tenant_id),
         "circuit_breakers": request.app.state.orchestrator.router.circuit_snapshot(),
     }
+
+
+class ModelToggle(BaseModel):
+    model: str = Field(min_length=1, max_length=120)
+    disabled: bool = True
+
+
+@router.put("/models")
+async def toggle_model(
+    payload: ModelToggle,
+    request: Request,
+    principal: Principal = Depends(require_permission("admin:governance")),
+    session: AsyncSession = Depends(get_db),
+):
+    """Desabilita um modelo específico para o tenant.
+
+    O orquestrador consulta esta lista antes de cada inferência, então a decisão
+    vale mesmo que a interface seja ignorada.
+    """
+    store = _store(request)
+    models = await store.set_model_disabled(principal.tenant_id, payload.model, payload.disabled)
+    await AuditLog(session).append(
+        tenant_id=principal.tenant_id,
+        actor_id=principal.email,
+        actor_role=principal.role,
+        action="admin.governance.model",
+        resource=f"model:{payload.model}",
+        decision="deny" if payload.disabled else "allow",
+        payload={"disabled": payload.disabled},
+    )
+    await session.commit()
+    return {"ok": True, "disabled_models": sorted(models)}

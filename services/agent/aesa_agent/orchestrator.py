@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import math
 import secrets
 import time
 import uuid
@@ -26,6 +27,7 @@ from aesa_core.distributed import (
     QueueGuard,
     RedisBudgetLedger,
     RedisConcurrencyGate,
+    TokenWindow,
     estimate_reservation_usd,
 )
 from aesa_core.events import EventBus
@@ -207,6 +209,7 @@ class AgentOrchestrator:
         self.dlq = DeadLetterQueue(max_attempts=settings.run_max_attempts)
         self.leases = LeaseManager(ttl_seconds=settings.lease_ttl_seconds)
         self.queue_guard = QueueGuard(limit=settings.max_queue_depth)
+        self.tokens = TokenWindow()
         self.redis: Any = None
         self.governance: Any = None
         # Contadores de workflow por run. Ficam no processo porque o worker é quem
@@ -342,8 +345,22 @@ class AgentOrchestrator:
             gate_token = None
             gate_key = ""
 
+            disabled = await self._disabled_models(tenant_id)
+            effective_model = self.router.model_for(context)
+            if effective_model in disabled:
+                LIMIT_BLOCKS.labels(scope="model_disabled").inc()
+                await self._emit(
+                    str(state.get("run_id")),
+                    "model.disabled",
+                    {"model": effective_model, "stage": context.stage},
+                )
+                raise LimitExceeded("model_disabled", f"model {effective_model} desabilitado")
             if await self._check_governance(tenant_id, user_id):
                 budget_exceeded = True
+            # Inicializados fora do `if`: quando o orçamento já está estourado o
+            # bloco é pulado, e a reconciliação de TPM ainda precisa checar vazio.
+            tpm_key = ""
+            tpm_reserved = 0
             if not budget_exceeded:
                 await self._enforce_workflow_limits(state)
                 if self.settings.budget_reservation_enabled:
@@ -377,6 +394,24 @@ class AgentOrchestrator:
                             "budget.blocked",
                             {"stage": context.stage, "reason": "reservation refused"},
                         )
+                if not budget_exceeded and self.settings.llm_tpm_model:
+                    provider_key = self.settings.llm_mode or "unknown"
+                    window = time.strftime("%Y%m%d%H%M", time.gmtime())
+                    tpm_key = TokenWindow.key(tenant_id, provider_key, effective_model, window)
+                    tpm_reserved = self._estimate_tokens(context)
+                    allowed = await self.tokens.reserve(
+                        tpm_key, tokens=tpm_reserved, limit=self.settings.llm_tpm_model
+                    )
+                    if not allowed:
+                        LIMIT_BLOCKS.labels(scope="tpm").inc()
+                        if reservation is not None:
+                            await self.budget.settle(reservation, actual_usd=0.0)
+                        limit = self.settings.llm_tpm_model
+                        raise LimitExceeded(
+                            "tpm",
+                            f"TPM de {effective_model} excedido ({limit}/min)",
+                            retry_after=60,
+                        )
                 if not budget_exceeded:
                     # Chave por modelo/provider **efetivos**, não pelo modo: "cli"
                     # pode servir modelos diferentes e o limite é por modelo.
@@ -407,6 +442,10 @@ class AgentOrchestrator:
                 if gate_token is not None:
                     await self.gate.release(gate_key, gate_token)
             reply = route.reply
+            if tpm_key:
+                # Reconciliação: o estimado pode ter sobrado ou faltado.
+                actual = reply.usage.prompt_tokens + reply.usage.completion_tokens
+                await self.tokens.reconcile(tpm_key, delta=actual - tpm_reserved)
             if reservation is not None:
                 measured = reply.usage.cost_usd if not reply.usage.simulated else 0.0
                 await self.budget.settle(reservation, actual_usd=measured)
@@ -1855,6 +1894,7 @@ class AgentOrchestrator:
         self.dlq = DeadLetterQueue(client, max_attempts=self.settings.run_max_attempts)
         self.leases = LeaseManager(client, ttl_seconds=self.settings.lease_ttl_seconds)
         self.queue_guard = QueueGuard(client, limit=self.settings.max_queue_depth)
+        self.tokens = TokenWindow(client)
 
     def set_lease(self, run_id: str, lease: Any) -> None:
         self._leases[run_id] = lease
@@ -1892,6 +1932,20 @@ class AgentOrchestrator:
             tenant_day_usd=self.settings.budget_tenant_usd_day,
             tenant_month_usd=self.settings.budget_tenant_usd_month,
         )
+
+    async def _disabled_models(self, tenant_id: str) -> set[str]:
+        if self.governance is None:
+            return set()
+        try:
+            return await self.governance.disabled_models(tenant_id)
+        except Exception:  # noqa: BLE001 - governança nunca derruba uma inferência
+            return set()
+
+    @staticmethod
+    def _estimate_tokens(context: Any) -> int:
+        """Estimativa conservadora da chamada inteira (prompt + teto de saída)."""
+        prompt_chars = len(build_prompt_text(context))
+        return math.ceil(prompt_chars / 4) + 800
 
     async def _check_governance(self, tenant_id: str, user_id: str) -> bool:
         """Bloqueio de usuário e kill switch do tenant.

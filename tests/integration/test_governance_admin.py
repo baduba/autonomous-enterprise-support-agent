@@ -111,3 +111,32 @@ async def test_governance_change_is_audited(api):
     )
     audit = await api.get("/api/v1/audit", headers=admin)
     assert "admin.governance.update" in [entry["action"] for entry in audit.json()["items"]]
+
+
+async def test_disabled_model_blocks_the_inference_with_a_clear_reason(app_factory):
+    """Modelo desabilitado pelo admin barra a chamada antes de gastar token."""
+    app = await app_factory(llm_allowed_models="openai/gpt-4o-mini,anthropic/x", llm_mode="openai")
+    admin = await login(app, "admin@acme.example")
+    employee = await login(app, "joao.pereira@acme.example")
+
+    for model in ("openai/gpt-4o-mini", "anthropic/x"):
+        response = await app.put(
+            "/api/v1/admin/governance/models",
+            headers=admin,
+            json={"model": model, "disabled": True},
+        )
+        assert response.status_code == 200
+    listed = await app.get("/api/v1/admin/governance", headers=admin)
+    assert len(listed.json()["disabled_models"]) == 2
+
+    run_id = await start_run(app, employee, "Minha VPN caiu e não consigo acessar o ERP.")
+    detail = await wait_run(app, employee, run_id, states=SETTLED)
+    assert detail["run"]["status"] in {"failed", "blocked"}
+    assert any(
+        "model_disabled" in (step.get("summary") or "")
+        or "desabilitado" in (step.get("summary") or "")
+        for step in detail["steps"]
+        if step["status"] == "error"
+    )
+    metrics = await app.get("/metrics")
+    assert 'aesa_limit_blocks_total{scope="model_disabled"}' in metrics.text

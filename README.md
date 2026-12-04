@@ -19,11 +19,11 @@ policy says so. Built as a portfolio-grade reference implementation, not a chatb
 | Multi-tenant isolation and RBAC enforced on every tool | `services/core/aesa_core/security.py` |
 | SSE execution timeline (state, agent, tools, policy, latency, cost, trace) | `apps/web/src/app/(app)/agent`, `services/api/aesa_api/routes/runs.py` |
 | OpenTelemetry traces, Prometheus metrics, provisioned Grafana dashboards | `observability/` |
-| FinOps: model routing, budgets, cache, circuit breaker, real vs projected cost | `services/agent/aesa_agent/providers/router.py` |
-| Tests, 84-case evaluation dataset (simulated + real, kept apart) | `tests/`, `evaluations/` |
-| One-click interview demo (conversation, workflow, tools, policy, evidence, approval, cost) | `apps/web/src/app/(app)/demo` |
-| k6 load scripts, measured capacity and documented bottlenecks | `benchmarks/`, [docs/scalability.md](docs/scalability.md) |
-| Bug log: what broke under load and the invariant that fixed it | [docs/bugs.md](docs/bugs.md) |
+| FinOps: roteamento, orçamentos, cache, circuit breaker, custo real vs projetado; auditoria de tokens por etapa | `services/agent/aesa_agent/providers/router.py`, [docs/auditoria-de-tokens.md](docs/auditoria-de-tokens.md) |
+| 108 testes + dataset de 84 casos (simulado e real separados) + harness documentado | `tests/`, `evaluations/`, [docs/harness.md](docs/harness.md) |
+| Demo de entrevista em um clique (conversa, workflow, ferramentas, política, evidência, aprovação, custo) | `apps/web/src/app/(app)/demo` |
+| Scripts k6, capacidade medida e gargalos documentados | `benchmarks/`, [docs/scalability.md](docs/scalability.md) |
+| Catálogo de bugs (27) e aprendizados: o que quebrou e o invariante que corrigiu | [docs/bugs.md](docs/bugs.md), [docs/aprendizados-e-boas-praticas.md](docs/aprendizados-e-boas-praticas.md) |
 
 ## Quick start
 
